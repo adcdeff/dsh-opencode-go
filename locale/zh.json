@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "OpenCode Go",
+    "description": "OpenCode Go 订阅用量与原生模型接入，支持 Go、Go Plus 与 Go Teams。无需登录：粘贴一次 OpenCode API 密钥后即保存在 DSH 凭据库中，只有 Host 会把它发送到 opencode.ai 官方端点。左侧边栏页脚、设置上方的卡片展示官方 5 小时滚动、每周、每月三项限额，并按 DSH token 用量与官方价格给出每模型本地估算，还可按需拉取官方工作区用量导出。依赖内置的 llm-pi-ai 模型提供方插件。",
+    "detail": "docs/DETAIL.zh.md"
+  }
+}

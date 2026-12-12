@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "OpenCode Go",
+    "description": "OpenCode Go subscription usage and a native model provider for Go, Go Plus, and Go Teams. No login: paste an OpenCode API key once and it is stored in DSH's credential store, then sent only from the Host to official opencode.ai endpoints. The card in the left sidebar footer, above Settings, shows the official rolling 5-hour, weekly, and monthly limits, a per-model local estimate from DSH token usage and official prices, and an optional official workspace usage export. Requires the built-in llm-pi-ai provider plugin.",
+    "detail": "docs/DETAIL.md"
+  }
+}

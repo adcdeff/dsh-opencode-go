@@ -1,0 +1,7 @@
+# Adds the dsh-opencode-go Host/Client plugin row to a DSH profile.
+# The plugin has no Cordis config fields; user preferences live in its own
+# state file, and the OpenCode Go model provider is written through the DSH
+# settings service only after the user saves an API key.
+- insert:
+    - id: opencode-go
+      name: dsh-opencode-go

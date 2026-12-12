@@ -1,0 +1,220 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Readable } from 'node:stream'
+import { apply } from '../index.js'
+import { CHAT_BASE_URL, CREDENTIAL_REF, PROVIDER_ID } from '../lib/constants.js'
+
+/** Fake JSON response for the official endpoints. */
+function officialResponse(payload) {
+  return new Response(JSON.stringify(payload), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
+/** A catalog entry accepted by the Host mapper. */
+function catalogPayload() {
+  return {
+    object: 'list',
+    data: [{
+      id: 'glm-5.3',
+      type: 'chat',
+      name: 'GLM-5.3',
+      limit: { context: 1_000_000, output: 131_072 },
+      cost: { text: { input: { price: 1.4 }, output: { price: 4.4 } } },
+      capabilities: { tools: { supported: true }, reasoning: { supported: true, effort: ['low', 'high', 'max'] } },
+      modalities: { input: ['text'] },
+      go: { monthly_usage: { go: 200, 'go-plus': 400, 'go-teams': 205 }, featured: true },
+    }],
+  }
+}
+
+/** Minimal response collector. */
+function response() {
+  return {
+    headersSent: false,
+    statusCode: 200,
+    headers: {},
+    body: '',
+    setHeader(name, value) { this.headers[String(name).toLowerCase()] = String(value) },
+    end(chunk) {
+      this.headersSent = true
+      if (chunk !== undefined) this.body += String(chunk)
+    },
+    destroy() { this.headersSent = true },
+  }
+}
+
+/** Minimal JSON request. */
+function request({ method = 'GET', body } = {}) {
+  const req = Readable.from(body === undefined ? [] : [Buffer.from(JSON.stringify(body), 'utf8')])
+  req.method = method
+  req.headers = body === undefined
+    ? { 'content-type': 'application/json', 'content-length': '0' }
+    : { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(JSON.stringify(body))) }
+  return req
+}
+
+/** Fake Host context with real-ish credentials/settings services. */
+function fakeContext() {
+  const routes = new Map()
+  const disposers = []
+  const settingsState = { revision: 1, providers: {} }
+  const credentialsState = { configured: false, key: undefined }
+  const credentials = {
+    async describe() {
+      return credentialsState.configured
+        ? { configured: true, source: 'file', masked: 'oc_sk_TE…7890', writable: true }
+        : { configured: false, writable: true }
+    },
+    async resolve() {
+      return credentialsState.configured ? { value: credentialsState.key, source: 'file' } : undefined
+    },
+    async set(_ref, value) {
+      credentialsState.configured = true
+      credentialsState.key = value
+    },
+    async unset() {
+      credentialsState.configured = false
+      credentialsState.key = undefined
+    },
+  }
+  const settings = {
+    describe() {
+      return [{
+        ns: 'llm-pi-ai',
+        revision: settingsState.revision,
+        schema: { type: 'object', properties: { providers: { type: 'object' } } },
+        value: { providers: structuredClone(settingsState.providers) },
+      }]
+    },
+    async mutate(ns, operations, expected) {
+      assert.equal(ns, 'llm-pi-ai')
+      assert.equal(expected, settingsState.revision)
+      for (const operation of operations) {
+        const key = operation.path[1]
+        if (operation.op === 'set') settingsState.providers[key] = structuredClone(operation.value)
+        else delete settingsState.providers[key]
+      }
+      settingsState.revision++
+    },
+  }
+  const ctx = {
+    logger: { warn() {}, info() {}, debug() {} },
+    webServer: {
+      register(route) {
+        assert.equal(routes.has(route.path), false)
+        routes.set(route.path, route.handler)
+        return () => { routes.delete(route.path) }
+      },
+    },
+    effect(callback) {
+      const disposer = callback()
+      disposers.push(disposer)
+      return disposer
+    },
+    on() { return () => {} },
+    get(name) {
+      if (name === 'credentials') return credentials
+      if (name === 'settings') return settings
+      if (name === 'llm') {
+        return {
+          listConfigurableProviders() {
+            return [{ provider: 'openai', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'openai'] }]
+          },
+        }
+      }
+      if (name === 'connection') return { requestRejection: () => undefined }
+      return undefined
+    },
+  }
+  return { ctx, routes, disposers, settingsState, credentialsState }
+}
+
+test('saving a key verifies it, writes only the credential reference, and never leaks the key', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-key-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  const sentinel = 'oc_sk_TESTONLY_1234567890'
+  let usageCalls = 0
+  let catalogCalls = 0
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text === 'https://opencode.ai/inference/go/v1/usage') {
+      usageCalls++
+      return officialResponse({
+        usage: {
+          rolling: { status: 'ok', percent: 30, resetsAt: '2026-11-21T15:00:00.000Z' },
+          weekly: { status: 'ok', percent: 50, resetsAt: '2026-11-23T00:00:00.000Z' },
+          monthly: { status: 'ok', percent: 50, resetsAt: '2026-12-01T00:00:00.000Z' },
+        },
+      })
+    }
+    if (text === 'https://opencode.ai/inference/go/v1/models') {
+      catalogCalls++
+      return officialResponse(catalogPayload())
+    }
+    throw new Error(`unexpected URL ${text}`)
+  }
+  try {
+    const fake = fakeContext()
+    apply(fake.ctx)
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    const keyRes = response()
+    await fake.routes.get('/opencode-go/key')(request({ method: 'POST', body: { key: sentinel } }), keyRes)
+    assert.equal(keyRes.statusCode, 200)
+    assert.equal(JSON.parse(keyRes.body).ok, true)
+    assert.equal(keyRes.body.includes(sentinel), false)
+    assert.equal(fake.credentialsState.configured, true)
+    assert.equal(fake.credentialsState.key, sentinel)
+    assert.ok(usageCalls >= 1)
+    assert.ok(catalogCalls >= 1)
+
+    const saved = fake.settingsState.providers[PROVIDER_ID]
+    assert.ok(saved, 'provider entry must be written')
+    assert.equal(saved.apiKeyEnv, CREDENTIAL_REF)
+    assert.equal(saved.baseURL, CHAT_BASE_URL)
+    assert.equal(saved.models.length, 1)
+    assert.equal(saved.models[0].id, 'glm-5.3')
+    // The key must not appear anywhere in the provider settings.
+    assert.equal(JSON.stringify(saved).includes(sentinel), false)
+
+    const statusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), statusRes)
+    assert.equal(statusRes.statusCode, 200)
+    assert.equal(statusRes.body.includes(sentinel), false)
+    assert.equal(JSON.parse(statusRes.body).configured, true)
+    assert.equal(JSON.parse(statusRes.body).usage.rolling.percent, 30)
+
+    const detailRes = response()
+    await fake.routes.get('/opencode-go/detail')(request(), detailRes)
+    assert.equal(detailRes.statusCode, 200)
+    assert.equal(detailRes.body.includes(sentinel), false)
+
+    // Close the plugin so its debounced state write flushes before the read.
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 150))
+
+    // The durable state contains the cached catalog/usage, never the key.
+    const stateText = await readFile(join(home, 'opencode-go', 'state-test.json'), 'utf8')
+    assert.equal(stateText.includes(sentinel), false)
+    assert.equal(stateText.includes('oc_sk_'), false)
+    assert.ok(stateText.includes('glm-5.3'))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})

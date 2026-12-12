@@ -1,0 +1,13 @@
+node_modules/
+.env
+.env.*
+.credentials*
+state*.json
+state-*.json
+*.state.json
+*.corrupt-*
+*.log
+*.tmp
+.DSH*
+coverage/
+dist/
