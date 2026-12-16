@@ -197,13 +197,20 @@ test('requestOfficial maps network failures to NETWORK', async () => {
 })
 
 test('requestOfficial maps internal timeouts to TIMEOUT', async () => {
-  const fetchImpl = (url, init) => new Promise((resolve, reject) => {
-    init.signal.addEventListener('abort', () => reject(init.signal.reason ?? new Error('aborted')), { once: true })
-  })
-  await assert.rejects(
-    requestOfficial(MODELS_URL, { fetchImpl, timeoutMs: 20 }),
-    isCode(ERRORS.TIMEOUT),
-  )
+  // Node 22's AbortSignal.timeout() timer is unref'ed; hold the event loop
+  // open here like a real in-flight socket would so the abort can fire.
+  const keepAlive = setTimeout(() => {}, 1_000)
+  try {
+    const fetchImpl = (url, init) => new Promise((resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(init.signal.reason ?? new Error('aborted')), { once: true })
+    })
+    await assert.rejects(
+      requestOfficial(MODELS_URL, { fetchImpl, timeoutMs: 20 }),
+      isCode(ERRORS.TIMEOUT),
+    )
+  } finally {
+    clearTimeout(keepAlive)
+  }
 })
 
 test('requestOfficial maps caller aborts to NETWORK', async () => {
