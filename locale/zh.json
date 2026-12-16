@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "OpenCode Go",
-    "description": "OpenCode Go 订阅用量与原生模型接入，支持 Go、Go Plus 与 Go Teams。无需登录：粘贴一次 OpenCode API 密钥后即保存在 DSH 凭据库中，只有 Host 会把它发送到 opencode.ai 官方端点。左侧边栏页脚、设置上方的卡片展示官方 5 小时滚动、每周、每月三项限额，并按 DSH token 用量与官方价格给出每模型本地估算，还可按需拉取官方工作区用量导出。依赖内置的 llm-pi-ai 模型提供方插件。",
+    "title": "dsh-opencode-go",
+    "description": "OpenCode Go 订阅用量与原生模型接入，支持 Go、Go Plus 与 Go Teams。无需登录：粘贴一次 OpenCode API 密钥后即保存在 DSH 凭据库中，只有 Host 会把它发送到 opencode.ai 官方端点。左侧边栏页脚、设置上方的卡片展示官方 5 小时滚动、每周、每月三项限额，右下角圆圈按钮可直接刷新，新模型与额度告警提示显示在卡片底行；详情对话框展示红绿密钥状态、有效期、权限与模型调用能力，并提供可勾选并同步到 DSH 模型选择器的模型目录（勾选优先、新模型其次、其余按字母序），费用/免费合并列默认紧随模型名称，名称旁可一键复制模型 id，列顺序可直接拖动或左右调整，并支持新模型自动检测与轮换提示、80/90/100% 额度告警与提示音、用量额度旁的访问控制台入口，以及按 DSH token 用量与官方价格给出的每模型本地估算。依赖内置的 llm-pi-ai 模型提供方插件。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

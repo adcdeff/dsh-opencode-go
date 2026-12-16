@@ -13,31 +13,43 @@
  * models list, the usage meters, and the optional usage export.
  */
 import {
+  ALERT_METERS,
+  ALERT_THRESHOLDS,
+  CATALOG_COLUMNS,
   CREDENTIAL_REF,
+  DEFAULT_FALLBACK_MS,
   DEFAULT_PLAN,
   ERRORS,
   MANUAL_REFRESH_COOLDOWN_MS,
   MAX_BODY_BYTES,
   MAX_KEY_LENGTH,
+  MAX_NEW_NOTICE_ACK,
+  MAX_NEW_WINDOW_DAYS,
+  MAX_SELECTED_MODELS,
   MIN_KEY_LENGTH,
+  MIN_NEW_WINDOW_DAYS,
   PLANS,
   ROUTES,
   USAGE_EXPORT_RANGE,
   VERSION,
+  normalizeCatalogColumns,
+  validateFallbackMs,
 } from './lib/constants.js'
 import { HttpError, readJsonObject, sendJson } from './lib/http.js'
 import { registerRoutes } from './lib/routes.js'
-import { StateStore, resolveStatePath } from './lib/state.js'
+import { StateStore, emptyUsageSync, resolveStatePath } from './lib/state.js'
 import { fetchUsage as fetchUsageOfficial, failureFromError, isAuthFailure } from './lib/usage.js'
-import { chatModels, fetchCatalog, findModel, toUiModels } from './lib/catalog.js'
+import { chatModels, computeNewModels, fetchCatalog, findModel, mergeCatalogState, toUiModels } from './lib/catalog.js'
 import { fetchUsageExport } from './lib/usage-export.js'
 import { clearLedger, emptyLedger, pruneLedger, summarizeLedger } from './lib/ledger.js'
 import { UsageScheduler, validateIntervals } from './lib/scheduler.js'
+import { CatalogWatcher, validateCatalogInterval } from './lib/catalog-watch.js'
+import { ackDismiss, ackSound, computeAlerts } from './lib/alerts.js'
+import { fetchAccount, modelAccessOf } from './lib/account.js'
 import { installRequestHeaders, installStreamTracking } from './lib/tracker.js'
 import {
   ProviderError,
   ensureProvider,
-  manualSetup,
   providerStatus,
   refreshProviderModels,
   removeProvider,
@@ -46,8 +58,12 @@ import {
 /** Cordis plugin name. */
 export const name = 'opencode-go'
 
-/** The browser broker and web-server route registry this plugin depends on. */
-export const inject = ['webServer', 'connection', 'profileContext']
+/**
+ * The browser broker and web-server route registry this plugin depends on.
+ * `connection` supplies the authenticated owner Peer and source checks for the
+ * routes registered with `auth: 'required'`.
+ */
+export const inject = ['webServer', 'connection', 'credentials']
 
 /**
  * @param {object} ctx - Host plugin context.
@@ -93,6 +109,7 @@ function toHttpError(error) {
   const code = typeof error === 'object' && error !== null ? error.code : undefined
   if (code === ERRORS.KEY_INVALID) return new HttpError(code, 401)
   if (code === ERRORS.KEY_FORBIDDEN || code === ERRORS.SUBSCRIPTION_REQUIRED) return new HttpError(code, 403)
+  if (code === ERRORS.MODEL_ACCESS_MISSING) return new HttpError(code, 409)
   if (code === ERRORS.RATE_LIMITED) return new HttpError(code, 429)
   if (code === ERRORS.NOT_CONFIGURED) return new HttpError(code, 409)
   if (code === ERRORS.EXPORT_FORBIDDEN) return new HttpError(code, 403)
@@ -152,28 +169,24 @@ export function apply(ctx) {
     }
   }
 
-  // Prefer the live profile context over process environment variables: the
-  // Desktop host process does not always export DSH_PROFILE, and the settings
-  // service exposes the authoritative profile name/home. The env fallback
-  // keeps CLI and test compositions working.
-  const profileContext = service(ctx, 'profileContext')
-  const statePath = resolveStatePath({
-    env: profileContext !== undefined && typeof profileContext.name === 'string'
-      ? {
-          ...process.env,
-          ...(typeof profileContext.home === 'string' ? { DSH_HOME: profileContext.home } : {}),
-          DSH_PROFILE: profileContext.name,
-        }
-      : process.env,
-  })
+  // DSH exports DSH_HOME and DSH_PROFILE for a profile launch; the resolver
+  // also falls back to DSH_PROFILE_DIR's basename. Do not read
+  // profileContext.name/home: DSH 0.3 no longer exposes those fields.
+  const statePath = resolveStatePath({ env: process.env })
   const store = new StateStore({ filePath: statePath })
   // The tracker and the durable state share this object from the first apply
   // pass, so stream accounting and debounced writes cannot target different
   // ledgers across a catalog/usage state replacement.
   const liveLedger = emptyLedger()
+  /** Session ids that used opencode-go since their last idle turn boundary. */
+  const usageDirtySessions = new Set()
+  /** Per-session debounce timers for the latest completed model stream. */
+  const usageStreamRefreshTimers = new Map()
   let disposed = false
   let exportSnapshot = null
   let lastManualRefresh = 0
+  let hasCredential = false
+  let credentialWritePending = false
   const pollAbort = new AbortController()
 
   /** Counter fields shared by every ledger bucket. */
@@ -229,6 +242,34 @@ export function apply(ctx) {
       return store.get()
     } catch {
       return undefined
+    }
+  }
+
+  /**
+   * Model access from the last successful account check.
+   *
+   * A failed account check leaves the stored permissions stale, so its result
+   * is treated as unknown rather than letting an old scope block or allow a
+   * provider write.
+   * @returns {boolean|null} true/false when known, null when unknown.
+   */
+  function storedModelAccess() {
+    const account = currentState()?.account
+    if (account === null || account === undefined) return null
+    if (account.failure !== null && account.failure !== undefined) return null
+    return modelAccessOf(account)
+  }
+
+  /**
+   * Add the derived model-access flag to the account sent to the Client.
+   * @param {object|null|undefined} account - stored account.
+   * @returns {object|null} account with `modelAccess`, or null.
+   */
+  function accountForStatus(account) {
+    if (account === null || account === undefined) return null
+    return {
+      ...account,
+      modelAccess: account.failure ? null : modelAccessOf(account),
     }
   }
 
@@ -297,6 +338,17 @@ export function apply(ctx) {
   }
 
   /**
+   * Merge a freshly fetched catalog into the durable state (first-sighting
+   * timestamps and the one-time default selection).
+   * @param {{ fetchedAt: string, models: Array<object> }} result - normalized catalog.
+   * @returns {Promise<void>} after the merge is persisted.
+   */
+  async function mergeCatalog(result) {
+    const state = currentState()
+    await persist(mergeCatalogState(state, result))
+  }
+
+  /**
    * Fetch and cache the official model catalog. A key is optional; with one the
    * list reflects the workspace.
    * @param {{ force?: boolean }} [options] - force a refresh.
@@ -309,11 +361,44 @@ export function apply(ctx) {
     }
     const token = await resolveKey()
     const result = await fetchCatalog({ token: token ?? undefined })
-    await persist({ catalog: { fetchedAt: result.fetchedAt, models: result.models } })
+    await mergeCatalog(result)
     return { fetchedAt: result.fetchedAt, models: result.models }
   }
 
-  /** @returns {{ activeMs: number, idleMs: number, plan: string }} validated intervals/settings. */
+  /**
+   * Refresh the official credential description (expiry and scopes). Failure is
+   * recorded but never blocks usage polling or the catalog.
+   * @returns {Promise<object|null>} the fresh account snapshot, or null.
+   */
+  async function refreshAccount() {
+    const token = await resolveKey()
+    if (token === null) return null
+    try {
+      const account = await fetchAccount({ token, signal: pollAbort.signal })
+      await persist({ account: { ...account, failure: null } })
+      return account
+    } catch (error) {
+      const failure = failureFromError(error)
+      const previous = currentState()?.account
+      const base = typeof previous === 'object' && previous !== null ? previous : {}
+      // Persist an attempt timestamp even for the first failure so the UI can
+      // surface `key.accountFailed` instead of pretending no check happened.
+      await persist({
+        account: {
+          fetchedAt: new Date().toISOString(),
+          workspaceName: null,
+          expiresAt: null,
+          permissions: null,
+          scopes: [],
+          ...base,
+          failure,
+        },
+      })
+      return null
+    }
+  }
+
+  /** @returns {{ activeMs: number, idleMs: number, plan: string, catalogAutoRefresh: boolean, catalogIntervalMs: number, newWindowDays: number, alertSound: boolean }} validated settings. */
   function settingsOf() {
     const state = currentState()
     const settings = state?.settings ?? {}
@@ -324,11 +409,33 @@ export function apply(ctx) {
         idleMs: settings.idleMs,
       })
     } catch {
-      intervals = { activeMs: 60_000, idleMs: 60_000 }
+      intervals = { activeMs: 30_000, idleMs: 30_000 }
     }
+    let fallbackMs = DEFAULT_FALLBACK_MS
+    try {
+      fallbackMs = validateFallbackMs(settings.fallbackMs ?? DEFAULT_FALLBACK_MS)
+    } catch {
+      fallbackMs = DEFAULT_FALLBACK_MS
+    }
+    let catalogIntervalMs = 3_600_000
+    try {
+      catalogIntervalMs = validateCatalogInterval(settings.catalogIntervalMs)
+    } catch {
+      catalogIntervalMs = 3_600_000
+    }
+    const newWindowDays = Number.isInteger(settings.newWindowDays)
+      && settings.newWindowDays >= MIN_NEW_WINDOW_DAYS
+      && settings.newWindowDays <= MAX_NEW_WINDOW_DAYS
+      ? settings.newWindowDays
+      : 7
     return {
       ...intervals,
+      fallbackMs,
       plan: PLANS.includes(settings.plan) ? settings.plan : DEFAULT_PLAN,
+      catalogAutoRefresh: settings.catalogAutoRefresh !== false,
+      catalogIntervalMs,
+      newWindowDays,
+      alertSound: settings.alertSound !== false,
     }
   }
 
@@ -356,17 +463,320 @@ export function apply(ctx) {
     },
   })
 
+  const catalogWatcher = new CatalogWatcher({
+    // The catalog endpoint is public, but the automatic check only runs once a
+    // key is configured: detection is a subscription feature, not a crawler.
+    // A configured key is sent so the list stays workspace-scoped.
+    fetchCatalog: async () => {
+      const token = await resolveKey()
+      return fetchCatalog({ token: token ?? undefined, signal: pollAbort.signal })
+    },
+    onCatalog: async (result) => {
+      if (disposed) return
+      try {
+        await mergeCatalog(result)
+      } catch (error) {
+        warn('catalog merge failed', error)
+      }
+    },
+    onFailure: (error) => {
+      const code = typeof error === 'object' && error !== null ? error.code : undefined
+      warn('catalog auto-refresh failed', typeof code === 'string' ? error : undefined)
+    },
+    intervalMs: settingsOf().catalogIntervalMs,
+    enabled: false,
+  })
+
+  /**
+   * Apply the persisted catalog schedule, gated on a configured key.
+   * @returns {void}
+   */
+  function applyWatcher() {
+    if (disposed) return
+    const settings = settingsOf()
+    try {
+      catalogWatcher.setSchedule({
+        enabled: settings.catalogAutoRefresh && hasCredential,
+        intervalMs: settings.catalogIntervalMs,
+      })
+      if (settings.catalogAutoRefresh && hasCredential && !catalogWatcher.getState().running) {
+        catalogWatcher.start({ immediate: false })
+      }
+      if (!settings.catalogAutoRefresh || !hasCredential) catalogWatcher.stop()
+    } catch (error) {
+      warn('catalog watcher schedule failed', error)
+    }
+  }
+
+  /**
+   * Start the automatic runtime once a credential is known to be configured.
+   *
+   * The credentials service can become ready after the plugin's first apply
+   * pass (and a key may be installed externally). Activation is idempotent:
+   * only the first caller starts the scheduler and catalog watcher.
+   * @param {{ immediate?: boolean }} [options] - whether to poll usage at once.
+   * @returns {boolean} true when this call activated the runtime.
+   */
+  function activateRuntime({ immediate = true } = {}) {
+    if (disposed || credentialWritePending) return false
+    let alreadyStarted = false
+    try {
+      alreadyStarted = scheduler.getState().started === true
+    } catch {
+      alreadyStarted = false
+    }
+    if (hasCredential && alreadyStarted) return false
+    hasCredential = true
+    applyWatcher()
+    const settings = settingsOf()
+    try {
+      scheduler.setIntervals({ activeMs: settings.activeMs, idleMs: settings.idleMs })
+    } catch {
+      // Defaults are already valid.
+    }
+    try {
+      scheduler.start({ immediate })
+    } catch (error) {
+      warn('scheduler start failed', error)
+    }
+    return true
+  }
+
+  /**
+   * Reconcile the runtime after an external credential-reference edit.
+   * Plugin-initiated set/unset paths set `credentialWritePending` and update
+   * `hasCredential` themselves, so this mainly handles Console/credential UI
+   * changes while the plugin is already mounted.
+   * @returns {void}
+   */
+  function syncRuntimeFromCredential() {
+    if (disposed || credentialWritePending) return
+    void describeCredential().then((credential) => {
+      if (disposed || credentialWritePending) return
+      if (credential.configured) {
+        if (activateRuntime({ immediate: true })) {
+          void reconcileProviderSelection().catch((error) => {
+            warn('credential activation provider sync failed', error)
+          })
+        }
+        return
+      }
+      if (hasCredential) {
+        hasCredential = false
+        try {
+          scheduler.stop()
+        } catch {
+          // A stopped scheduler is already clean.
+        }
+        applyWatcher()
+      }
+    }).catch(() => {})
+  }
+
+  /**
+   * Append one bounded refresh diagnostic entry. No credential, response body
+   * or request detail is stored.
+   * @param {string} trigger - one of manual, turn-end, dialog-open, fallback, start.
+   * @param {number} startedAt - epoch ms when the refresh was requested.
+   * @param {object} result - scheduler snapshot.
+   * @returns {void}
+   */
+  function recordUsageSync(trigger, startedAt, result) {
+    const previousRaw = currentState()?.usageSync
+    const previous = previousRaw !== null && typeof previousRaw === 'object'
+      ? previousRaw
+      : emptyUsageSync()
+    const endedAt = Date.now()
+    const at = new Date(startedAt).toISOString()
+    const ok = result?.ok === true
+    const code = ok
+      ? null
+      : (typeof result?.failure?.code === 'string' ? result.failure.code : ERRORS.INTERNAL)
+    const durationMs = Math.max(0, endedAt - startedAt)
+    const recent = [
+      ...(Array.isArray(previous.recent) ? previous.recent : []),
+      { at, trigger, ok, code, durationMs },
+    ].slice(-20)
+    const usageSync = {
+      lastTrigger: trigger,
+      lastAttemptAt: at,
+      lastSuccessAt: ok ? new Date(endedAt).toISOString() : (previous.lastSuccessAt ?? null),
+      lastError: ok ? null : code,
+      lastDurationMs: durationMs,
+      recent,
+    }
+    void persist({ usageSync })
+  }
+
+  /**
+   * Request one event-driven usage refresh and record diagnostics for the
+   * caller that actually started the poll. Concurrent callers join the same
+   * in-flight poll and do not add duplicate history entries.
+   * @param {string} trigger - refresh cause.
+   * @returns {Promise<object|null>} scheduler snapshot.
+   */
+  async function requestUsageRefresh(trigger = 'turn-end', { manual = false } = {}) {
+    if (disposed) return null
+    const before = scheduler.getState()
+    const startedAt = Date.now()
+    const result = manual
+      ? await scheduler.refreshNow()
+      : await scheduler.requestRefresh({ trigger })
+    const after = scheduler.getState()
+    if (!before.polling && after.lastPollAt !== before.lastPollAt && result !== null) {
+      recordUsageSync(trigger, startedAt, result)
+    }
+    return result
+  }
+
+  /**
+   * Cancel a pending post-stream refresh for one session.
+   * @param {string} sessionId - session identity.
+   * @returns {void}
+   */
+  function clearUsageStreamTimer(sessionId) {
+    const timer = usageStreamRefreshTimers.get(sessionId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      usageStreamRefreshTimers.delete(sessionId)
+    }
+  }
+
+  /**
+   * Consume the dirty marker for a session and refresh once. Used both by the
+   * short post-stream debounce and by the idle backstop so they never double
+   * poll for the same turn.
+   * @param {string} sessionId - session identity.
+   * @returns {void}
+   */
+  function flushUsageSession(sessionId) {
+    clearUsageStreamTimer(sessionId)
+    if (!usageDirtySessions.delete(sessionId)) return
+    if (disposed || !hasCredential) return
+    void requestUsageRefresh('turn-end').catch(() => {})
+  }
+
+  /**
+   * Schedule a refresh after one opencode-go model execution finished. The
+   * one-second debounce coalesces rapid tool steps but updates long running
+   * turns before the agent reaches idle.
+   * @param {string} sessionId - session identity.
+   * @returns {void}
+   */
+  function scheduleUsageStreamRefresh(sessionId) {
+    if (disposed || !hasCredential) return
+    usageDirtySessions.add(sessionId)
+    // Keep an already-armed timer: resetting it on every new stream can starve
+    // refreshes during a rapid tool loop. One timer may cover several stream
+    // ends; the next end after it fires schedules another.
+    if (usageStreamRefreshTimers.has(sessionId)) return
+    const timer = setTimeout(() => {
+      usageStreamRefreshTimers.delete(sessionId)
+      if (disposed || !hasCredential) return
+      if (!usageDirtySessions.delete(sessionId)) return
+      void requestUsageRefresh('turn-end').catch(() => {})
+    }, 1_000)
+    if (typeof timer?.unref === 'function') timer.unref()
+    usageStreamRefreshTimers.set(sessionId, timer)
+  }
+
+  /**
+   * The provider model list implied by the current catalog selection.
+   *
+   * Every internal provider write goes through this helper so the DSH model
+   * picker always matches the catalog checkboxes. With no explicit selection
+   * yet (first run) the full catalog is used.
+   * @param {Array<object>} models - normalized catalog models.
+   * @returns {Array<object>} chat models to write.
+   */
+  function providerModelsForSelection(models) {
+    const chat = chatModels(Array.isArray(models) ? models : [])
+    const selected = currentState()?.prefs?.selected
+    if (!Array.isArray(selected) || selected.length === 0) return chat
+    const selectedSet = new Set(selected)
+    const subset = chat.filter(model => selectedSet.has(model.id))
+    return subset.length > 0 ? subset : chat
+  }
+
+  /**
+   * @param {string[]} left - ids.
+   * @param {string[]} right - ids.
+   * @returns {boolean} whether both lists contain the same ids.
+   */
+  function sameProviderIds(left, right) {
+    if (left.length !== right.length) return false
+    const set = new Set(left)
+    return right.every(id => set.has(id))
+  }
+
+  /**
+   * Reconcile the DSH provider model list with the saved selection on startup.
+   *
+   * The provider row is only rewritten on key save, preference change, or a
+   * manual provider action. Without this pass a restart can leave the model
+   * picker with the old models even though the catalog checkboxes (and the
+   * provider configuration count) show the new selection. A matching list is
+   * left untouched; an explicit empty selection is never expanded to all.
+   * @returns {Promise<void>} after the best-effort reconciliation.
+   */
+  async function reconcileProviderSelection() {
+    if (disposed || !hasCredential) return
+    if (storedModelAccess() === false) return
+    const state = currentState()
+    const chat = chatModels(state?.catalog?.models ?? [])
+    if (chat.length === 0) return
+    const selected = state?.prefs?.selected
+    if (Array.isArray(selected) && selected.length === 0) return
+    const selectedSet = Array.isArray(selected) ? new Set(selected) : null
+    const desired = selectedSet === null ? chat : chat.filter(model => selectedSet.has(model.id))
+    if (desired.length === 0) return
+    const llm = service(ctx, 'llm')
+    const settings = service(ctx, 'settings')
+    const status = providerStatus({ llm, settings })
+    if (sameProviderIds(Array.isArray(status.modelIds) ? status.modelIds : [], desired.map(model => model.id))) {
+      return
+    }
+    try {
+      if (status.configured === true) {
+        await refreshProviderModels({ llm, settings, models: desired })
+      } else {
+        await ensureProvider({ llm, settings, models: desired })
+      }
+    } catch (error) {
+      warn('startup provider selection sync failed', error)
+    }
+  }
+
+
   // Request-header contribution is synchronous and safe to install before the
   // state file has loaded.
   installRequestHeaders(ctx)
   installStreamTracking(ctx, {
     ledger: liveLedger,
-    scheduler,
     lookupModel,
+    onStreamStart: ({ sessionId }) => {
+      if (typeof sessionId === 'string' && sessionId.length > 0) {
+        usageDirtySessions.add(sessionId)
+      }
+    },
+    onStreamEnd: ({ sessionId }) => {
+      if (typeof sessionId === 'string' && sessionId.length > 0) {
+        scheduleUsageStreamRefresh(sessionId)
+      }
+    },
     onRecord: () => {
       // Persist lazily; StateStore debounces and the tracker runs at stream end.
       void persist({})
     },
+  })
+  ctx.on('credentials/reference-updated', (ref) => {
+    if (ref === CREDENTIAL_REF) syncRuntimeFromCredential()
+  })
+  ctx.on('agent/status', (payload) => {
+    if (payload?.status !== 'idle' || disposed || !hasCredential) return
+    const sessionId = typeof payload.agent?.id === 'string' ? payload.agent.id : null
+    if (sessionId === null) return
+    flushUsageSession(sessionId)
   })
 
   /** @returns {Promise<object>} the compact status payload. */
@@ -375,6 +785,22 @@ export function apply(ctx) {
     const credential = await describeCredential()
     const provider = providerStatus({ llm: service(ctx, 'llm'), settings: service(ctx, 'settings') })
     const settings = settingsOf()
+    // Self-heal a startup race: a configured key may become visible only after
+    // the plugin's first apply pass. Starting here also covers an externally
+    // installed key without waiting for the next desktop restart.
+    let schedulerStarted = false
+    try {
+      schedulerStarted = scheduler.getState().started === true
+    } catch {
+      schedulerStarted = false
+    }
+    if (credential.configured && (!hasCredential || !schedulerStarted) && !disposed) {
+      if (activateRuntime({ immediate: true })) {
+        void reconcileProviderSelection().catch((error) => {
+          warn('status activation provider sync failed', error)
+        })
+      }
+    }
     let schedulerState = {}
     try {
       schedulerState = scheduler.getState()
@@ -383,9 +809,26 @@ export function apply(ctx) {
     }
     const usage = state?.usage?.usage ?? null
     const failure = credential.configured ? (state?.usage?.failure ?? null) : null
+    const chat = chatModels(state?.catalog?.models ?? [])
     const catalog = state?.catalog === null || state?.catalog === undefined
       ? null
-      : { fetchedAt: state.catalog.fetchedAt, count: chatModels(state.catalog.models ?? []).length }
+      : { fetchedAt: state.catalog.fetchedAt, count: chat.length }
+    const newModels = computeNewModels(chat, {
+      now: Date.now(),
+      newWindowDays: settings.newWindowDays,
+      seen: state?.catalog?.seen ?? {},
+      baselineAt: state?.catalog?.baselineAt ?? null,
+    })
+    const selected = state?.prefs?.selected
+    const selectedSet = Array.isArray(selected) ? new Set(selected) : null
+    const ackedNew = state?.prefs?.newNoticeAck
+    const ackedSet = Array.isArray(ackedNew) ? new Set(ackedNew) : new Set()
+    const unselectedNew = (selectedSet === null
+      ? newModels
+      : newModels.filter(model => !selectedSet.has(model.id)))
+      .filter(model => !ackedSet.has(model.id))
+    const schedulerInflight = typeof schedulerState.inflight === 'number' ? schedulerState.inflight : 0
+    const schedulerNextPollAt = typeof schedulerState.nextPollAt === 'number' ? schedulerState.nextPollAt : null
     return {
       ok: true,
       now: Date.now(),
@@ -398,9 +841,29 @@ export function apply(ctx) {
       failure,
       provider,
       catalog,
+      newModels: unselectedNew,
+      newModelCount: unselectedNew.length,
+      account: accountForStatus(state?.account),
+      alerts: computeAlerts(usage, state?.alerts ?? {}),
       intervals: { activeMs: settings.activeMs, idleMs: settings.idleMs },
-      inflight: typeof schedulerState.inflight === 'number' ? schedulerState.inflight : 0,
-      nextPollAt: typeof schedulerState.nextPollAt === 'number' ? schedulerState.nextPollAt : null,
+      catalogSettings: {
+        autoRefresh: settings.catalogAutoRefresh,
+        intervalMs: settings.catalogIntervalMs,
+        newWindowDays: settings.newWindowDays,
+        alertSound: settings.alertSound,
+      },
+      inflight: schedulerInflight,
+      nextPollAt: schedulerNextPollAt,
+      scheduler: {
+        started: schedulerState.started === true,
+        inflight: schedulerInflight,
+        nextPollAt: schedulerNextPollAt,
+        lastPollAt: typeof schedulerState.lastPollAt === 'number' ? schedulerState.lastPollAt : null,
+        lastSuccessAt: typeof schedulerState.lastSuccessAt === 'number' ? schedulerState.lastSuccessAt : null,
+        authStopped: schedulerState.authStopped === true,
+      },
+      fallbackMs: settings.fallbackMs,
+      usageSync: state?.usageSync ?? emptyUsageSync(),
     }
   }
 
@@ -408,15 +871,29 @@ export function apply(ctx) {
   async function detailSnapshot() {
     const status = await statusSnapshot()
     const state = currentState()
-    const models = toUiModels(chatModels(state?.catalog?.models ?? []), status.plan)
+    const chat = chatModels(state?.catalog?.models ?? [])
+    const models = toUiModels(chat, status.plan, {
+      now: Date.now(),
+      newWindowDays: status.catalogSettings.newWindowDays,
+      seen: state?.catalog?.seen ?? {},
+      baselineAt: state?.catalog?.baselineAt ?? null,
+    })
     const ledger = summarizeLedger(liveLedger, { days: 30 })
+    const prefs = state?.prefs ?? { selected: null, columns: CATALOG_COLUMNS.slice(), catalogExpanded: false }
     return {
       ok: true,
       status,
       models,
       ledger,
       export: exportSnapshot,
-      manualSetup: manualSetup(),
+      prefs: {
+        selected: Array.isArray(prefs.selected) ? prefs.selected.slice() : chat.map(model => model.id),
+        columns: Array.isArray(prefs.columns) && prefs.columns.length > 0
+          ? prefs.columns.slice()
+          : CATALOG_COLUMNS.slice(),
+        catalogExpanded: prefs.catalogExpanded === true,
+      },
+      newWindowDays: status.catalogSettings.newWindowDays,
     }
   }
 
@@ -432,13 +909,26 @@ export function apply(ctx) {
     let verified = false
     let verifiedUsage = null
     let verifiedFetchedAt = null
-    try {
-      const result = await fetchUsageOfficial({ token: candidate })
+    let usageFailureCode = null
+    let account = null
+    let accountFailure = null
+
+    // Check usage and the key description together: usage proves the Go
+    // subscription, and `/me` proves whether the key may call models. Running
+    // them in parallel keeps one save bounded by one request timeout.
+    const [usageOutcome, accountOutcome] = await Promise.allSettled([
+      fetchUsageOfficial({ token: candidate }),
+      fetchAccount({ token: candidate }),
+    ])
+
+    if (usageOutcome.status === 'fulfilled') {
       verified = true
-      verifiedUsage = result.usage
-      verifiedFetchedAt = result.fetchedAt
-    } catch (error) {
-      const code = typeof error === 'object' && error !== null ? error.code : undefined
+      verifiedUsage = usageOutcome.value.usage
+      verifiedFetchedAt = usageOutcome.value.fetchedAt
+    } else {
+      const code = typeof usageOutcome.reason === 'object' && usageOutcome.reason !== null
+        ? usageOutcome.reason.code
+        : undefined
       if (code === ERRORS.KEY_INVALID) throw new HttpError(ERRORS.KEY_INVALID, 401)
       if (code === ERRORS.KEY_FORBIDDEN || code === ERRORS.SUBSCRIPTION_REQUIRED) {
         throw new HttpError(code, 403)
@@ -448,16 +938,28 @@ export function apply(ctx) {
       // unverified. An upstream 5xx, an invalid payload, or an internal failure
       // is surfaced instead of persisting a key that was never accepted.
       if (code === ERRORS.NETWORK || code === ERRORS.TIMEOUT) {
+        usageFailureCode = code
         warnings.push(code)
       } else {
-        throw toHttpError(error)
+        throw toHttpError(usageOutcome.reason)
       }
     }
 
+    if (accountOutcome.status === 'fulfilled') {
+      account = accountOutcome.value
+    } else {
+      accountFailure = failureFromError(accountOutcome.reason)
+      warnings.push(accountFailure.code)
+    }
+
+    credentialWritePending = true
     try {
       await credentials.set(CREDENTIAL_REF, candidate)
+      hasCredential = true
     } catch (error) {
       throw new HttpError(ERRORS.CREDENTIALS_UNAVAILABLE, 503)
+    } finally {
+      credentialWritePending = false
     }
 
     if (verified) {
@@ -466,10 +968,27 @@ export function apply(ctx) {
       await persist({
         usage: {
           ...(currentState()?.usage ?? {}),
-          failure: failureFromError(codedError(warnings[warnings.length - 1] ?? ERRORS.NETWORK)),
+          failure: failureFromError(codedError(usageFailureCode ?? ERRORS.NETWORK)),
         },
       })
     }
+    // A new key may replace a previous key with different permissions. Never
+    // keep the old key's workspace/scopes after a failed account check.
+    await persist({
+      account: account !== null
+        ? { ...account, failure: null }
+        : {
+            fetchedAt: new Date().toISOString(),
+            workspaceName: null,
+            expiresAt: null,
+            permissions: null,
+            scopes: [],
+            failure: accountFailure,
+          },
+    })
+
+    const modelAccess = modelAccessOf(account)
+    if (modelAccess === false) warnings.push(ERRORS.MODEL_ACCESS_MISSING)
 
     if (disposed) {
       // The plugin was unloaded while the request was in flight: the key is
@@ -485,13 +1004,23 @@ export function apply(ctx) {
     try {
       const catalog = await loadCatalog({ force: cachedModels().length === 0 })
       if (catalog.models.length === 0) warnings.push(ERRORS.CATALOG_UNAVAILABLE)
-      else {
+      else if (modelAccess !== false) {
         try {
-          await ensureProvider({
+          const models = providerModelsForSelection(catalog.models)
+          const outcome = await ensureProvider({
             llm: service(ctx, 'llm'),
             settings: service(ctx, 'settings'),
-            models: catalog.models,
+            models,
           })
+          // A pre-existing route is preserved by ensureProvider; sync its model
+          // list so the picker matches the checkbox selection after a re-save.
+          if (outcome !== null && typeof outcome === 'object' && outcome.created === false) {
+            await refreshProviderModels({
+              llm: service(ctx, 'llm'),
+              settings: service(ctx, 'settings'),
+              models,
+            })
+          }
         } catch (error) {
           warnings.push(error instanceof ProviderError ? error.code : ERRORS.PROVIDER_UNWRITABLE)
           warn('provider setup failed after key save', error)
@@ -501,6 +1030,8 @@ export function apply(ctx) {
       warnings.push(typeof error === 'object' && error !== null && error.code ? error.code : ERRORS.CATALOG_UNAVAILABLE)
       warn('catalog fetch failed after key save', error)
     }
+
+    applyWatcher()
 
     const intervals = settingsOf()
     scheduler.setIntervals({ activeMs: intervals.activeMs, idleMs: intervals.idleMs })
@@ -525,14 +1056,23 @@ export function apply(ctx) {
     if (credentials === undefined || typeof credentials.unset !== 'function') {
       throw new HttpError(ERRORS.CREDENTIALS_UNAVAILABLE, 503)
     }
+    credentialWritePending = true
     try {
       await credentials.unset(CREDENTIAL_REF)
+      hasCredential = false
     } catch (error) {
       throw new HttpError(ERRORS.CREDENTIALS_UNAVAILABLE, 503)
+    } finally {
+      credentialWritePending = false
     }
     scheduler.stop()
+    try {
+      catalogWatcher.stop()
+    } catch {
+      // A stopped watcher is already clean.
+    }
     exportSnapshot = null
-    await persist({ usage: null })
+    await persist({ usage: null, account: null, alerts: { ack: {}, sound: {} } })
     return statusSnapshot()
   }
 
@@ -546,13 +1086,51 @@ export function apply(ctx) {
     }
     if (body.activeMs !== undefined) next.activeMs = body.activeMs
     if (body.idleMs !== undefined) next.idleMs = body.idleMs
+    if (body.fallbackMs !== undefined) {
+      try {
+        next.fallbackMs = validateFallbackMs(body.fallbackMs)
+      } catch {
+        throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      }
+    }
+    if (body.catalogAutoRefresh !== undefined) {
+      if (typeof body.catalogAutoRefresh !== 'boolean') throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      next.catalogAutoRefresh = body.catalogAutoRefresh
+    }
+    if (body.catalogIntervalMs !== undefined) {
+      try {
+        next.catalogIntervalMs = validateCatalogInterval(body.catalogIntervalMs)
+      } catch {
+        throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      }
+    }
+    if (body.newWindowDays !== undefined) {
+      if (!Number.isInteger(body.newWindowDays)
+        || body.newWindowDays < MIN_NEW_WINDOW_DAYS
+        || body.newWindowDays > MAX_NEW_WINDOW_DAYS) {
+        throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      }
+      next.newWindowDays = body.newWindowDays
+    }
+    if (body.alertSound !== undefined) {
+      if (typeof body.alertSound !== 'boolean') throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      next.alertSound = body.alertSound
+    }
     let intervals
     try {
       intervals = validateIntervals({ activeMs: next.activeMs, idleMs: next.idleMs })
     } catch {
       throw new HttpError(ERRORS.BAD_REQUEST, 400)
     }
-    const settings = { plan: next.plan, ...intervals }
+    const settings = {
+      plan: next.plan,
+      ...intervals,
+      fallbackMs: next.fallbackMs,
+      catalogAutoRefresh: next.catalogAutoRefresh,
+      catalogIntervalMs: next.catalogIntervalMs,
+      newWindowDays: next.newWindowDays,
+      alertSound: next.alertSound,
+    }
     await persist({ settings })
     try {
       scheduler.setIntervals(intervals)
@@ -560,12 +1138,151 @@ export function apply(ctx) {
       // The persisted value is valid; a stopped scheduler may refuse a live
       // change until the next start, which is harmless.
     }
+    applyWatcher()
     return { ok: true }
   }
 
   /**
+   * Persist client preferences (model selection, column order, catalog fold)
+   * and, when asked, rewrite the provider model list to the selected subset.
+   * @param {object} body - request body.
+   * @returns {Promise<{ok: true, prefs: object, provider: object|null, warnings: string[], status: object}>} result.
+   */
+  async function updatePrefs(body) {
+    const state = currentState()
+    const current = state?.prefs ?? {
+      selected: null,
+      columns: CATALOG_COLUMNS.slice(),
+      catalogExpanded: false,
+      newNoticeAck: [],
+    }
+    const next = {
+      selected: Array.isArray(current.selected) ? current.selected.slice() : null,
+      columns: Array.isArray(current.columns) ? current.columns.slice() : CATALOG_COLUMNS.slice(),
+      catalogExpanded: current.catalogExpanded === true,
+      newNoticeAck: Array.isArray(current.newNoticeAck) ? current.newNoticeAck.slice() : [],
+    }
+    const models = cachedModels()
+    const chat = chatModels(models)
+    const known = new Set(chat.map(model => model.id))
+
+    if (body.ackNewModels !== undefined) {
+      if (!Array.isArray(body.ackNewModels)) throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      const ack = next.newNoticeAck.slice()
+      for (const value of body.ackNewModels) {
+        if (typeof value !== 'string' || !known.has(value) || ack.includes(value)) continue
+        ack.push(value)
+        if (ack.length >= MAX_NEW_NOTICE_ACK) break
+      }
+      next.newNoticeAck = ack
+    }
+
+    if (body.selected !== undefined) {
+      if (!Array.isArray(body.selected)) throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      const selected = []
+      for (const value of body.selected) {
+        if (typeof value !== 'string' || !known.has(value) || selected.includes(value)) continue
+        selected.push(value)
+        if (selected.length >= MAX_SELECTED_MODELS) break
+      }
+      next.selected = selected
+    }
+    if (body.columns !== undefined) {
+      if (!Array.isArray(body.columns)) throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      // Also migrates a legacy `price` order to the merged `cost` column.
+      next.columns = normalizeCatalogColumns(body.columns)
+    }
+    if (body.catalogExpanded !== undefined) {
+      if (typeof body.catalogExpanded !== 'boolean') throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      next.catalogExpanded = body.catalogExpanded
+    }
+    const before = currentState()?.prefs ?? null
+    // An identical patch must not schedule a durable write.
+    if (JSON.stringify(next) !== JSON.stringify(before)) await persist({ prefs: next })
+    const saved = currentState()?.prefs ?? next
+
+    const warnings = []
+    let provider = null
+    if (body.applyProvider === true) {
+      if (saved.selected !== null && saved.selected.length === 0) {
+        // An empty provider route would break DSH's model picker; keep the
+        // previous list and tell the client why nothing was written.
+        warnings.push('selection-empty')
+      } else if (storedModelAccess() === false) {
+        // The selection is still durable, but the key cannot call models, so
+        // rewriting the provider would only expose unusable routes.
+        warnings.push(ERRORS.MODEL_ACCESS_MISSING)
+      } else if (saved.selected !== null && hasCredential && !disposed) {
+        // Only a configured key may rewrite the provider: without one the write
+        // would either create a dead route or update a route no request can use.
+        const selectedSet = new Set(saved.selected)
+        const subset = chat.filter(model => selectedSet.has(model.id))
+        if (subset.length > 0) {
+          try {
+            provider = await refreshProviderModels({
+              llm: service(ctx, 'llm'),
+              settings: service(ctx, 'settings'),
+              models: subset,
+            })
+          } catch (error) {
+            warnings.push(error instanceof ProviderError ? error.code : ERRORS.PROVIDER_UNWRITABLE)
+            warn('provider model sync failed', error)
+          }
+        }
+      }
+    }
+    return {
+      ok: true,
+      prefs: {
+        selected: Array.isArray(saved.selected) ? saved.selected.slice() : null,
+        columns: Array.isArray(saved.columns) ? saved.columns.slice() : CATALOG_COLUMNS.slice(),
+        catalogExpanded: saved.catalogExpanded === true,
+      },
+      provider,
+      warnings,
+      status: await statusSnapshot(),
+    }
+  }
+
+  /**
+   * Acknowledge one usage alert or record that its sound already played.
+   *
+   * The client sends the threshold it displayed. Acknowledging only that
+   * threshold means a higher alert that appeared in the meantime stays visible
+   * (and audible) instead of being silently swallowed.
+   * @param {object} body - request body.
+   * @returns {Promise<{ok: true, alerts: Array<object>}>} remaining alerts.
+   */
+  async function updateAlerts(body) {
+    const usage = currentState()?.usage?.usage ?? null
+    const before = currentState()?.alerts ?? { ack: {}, sound: {} }
+    let alertsState = before
+    if (body.dismiss !== undefined) {
+      const dismiss = body.dismiss
+      const meter = typeof dismiss === 'string'
+        ? dismiss
+        : (dismiss !== null && typeof dismiss === 'object' ? dismiss.meter : undefined)
+      if (!ALERT_METERS.includes(meter)) throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      let threshold
+      if (dismiss !== null && typeof dismiss === 'object' && dismiss.threshold !== undefined) {
+        if (!ALERT_THRESHOLDS.includes(dismiss.threshold)) throw new HttpError(ERRORS.BAD_REQUEST, 400)
+        threshold = dismiss.threshold
+      }
+      alertsState = ackDismiss(alertsState, meter, usage, threshold)
+    }
+    if (body.markSounded !== undefined) {
+      if (!Array.isArray(body.markSounded)) throw new HttpError(ERRORS.BAD_REQUEST, 400)
+      alertsState = ackSound(alertsState, body.markSounded, usage)
+    }
+    const changed = JSON.stringify(alertsState) !== JSON.stringify(before)
+    if (changed) await persist({ alerts: alertsState })
+    return { ok: true, alerts: computeAlerts(usage, alertsState) }
+  }
+
+
+  /**
    * Run one manual refresh with a small cooldown.
-   * @returns {Promise<void>} after the operation is admitted.
+   * @returns {void} after the operation is admitted.
    */
   function admitManualRefresh() {
     const now = Date.now()
@@ -579,24 +1296,61 @@ export function apply(ctx) {
   async function refresh(body) {
     const target = body.target
     if (target !== 'usage' && target !== 'catalog') throw new HttpError(ERRORS.BAD_REQUEST, 400)
-    admitManualRefresh()
     if (target === 'usage') {
-      const snapshot = await scheduler.refreshNow()
+      const trigger = ['manual', 'turn-end', 'dialog-open', 'fallback'].includes(body.trigger)
+        ? body.trigger
+        : 'manual'
+      if (trigger === 'manual') admitManualRefresh()
+      let schedulerStarted = false
+      try {
+        schedulerStarted = scheduler.getState().started === true
+      } catch {
+        schedulerStarted = false
+      }
+      if (!hasCredential || !schedulerStarted) {
+        const credential = await describeCredential()
+        if (credential.configured && !disposed && activateRuntime({ immediate: false })) {
+          void reconcileProviderSelection().catch((error) => {
+            warn('manual refresh activation provider sync failed', error)
+          })
+        }
+      }
+      const snapshot = await requestUsageRefresh(trigger, { manual: trigger === 'manual' })
       if (snapshot !== null && typeof snapshot === 'object' && snapshot.ok === false) {
-        // Surface an auth/network/cooldown failure instead of reporting a
-        // successful manual refresh whose status would only show stale data.
-        throw toHttpError(codedError(snapshot.failure?.code ?? ERRORS.INTERNAL))
+        if (trigger === 'manual') {
+          // Surface an auth/network/cooldown failure instead of reporting a
+          // successful manual refresh whose status would only show stale data.
+          throw toHttpError(codedError(snapshot.failure?.code ?? ERRORS.INTERNAL))
+        }
+        // Event-driven refreshes keep the cached values on failure; diagnostics
+        // record the error and the client can retry on the next event/manual click.
+        return { ok: true, status: await statusSnapshot(), refreshFailed: true }
+      }
+      if (trigger === 'manual' || trigger === 'dialog-open') {
+        // Keep the key expiry/scopes block fresh when the user opens or
+        // explicitly refreshes usage; turn-end/fallback only refresh the meters.
+        void refreshAccount().then((account) => {
+          if (account !== null && modelAccessOf(account) !== false) {
+            void reconcileProviderSelection()
+          }
+        })
       }
       return { ok: true, status: await statusSnapshot() }
     }
+    admitManualRefresh()
     const catalog = await loadCatalog({ force: true })
+    // A manual catalog check restarts the automatic cadence.
+    applyWatcher()
     let provider = null
-    if (body.apply === true) {
+    if (body.apply === true && !disposed) {
+      if (storedModelAccess() === false) {
+        throw new HttpError(ERRORS.MODEL_ACCESS_MISSING, 409)
+      }
       try {
         provider = await refreshProviderModels({
           llm: service(ctx, 'llm'),
           settings: service(ctx, 'settings'),
-          models: catalog.models,
+          models: providerModelsForSelection(catalog.models),
         })
       } catch (error) {
         warn('provider model refresh failed', error)
@@ -618,11 +1372,16 @@ export function apply(ctx) {
       const result = await removeProvider({ llm, settings })
       return { ok: true, result, status: await statusSnapshot() }
     }
+    if (storedModelAccess() === false) {
+      throw new HttpError(ERRORS.MODEL_ACCESS_MISSING, 409)
+    }
     const catalog = await loadCatalog({ force: action === 'refresh-models' })
+    if (disposed) return { ok: true, result: null, status: await statusSnapshot() }
+    const models = providerModelsForSelection(catalog.models)
     try {
       const result = action === 'ensure'
-        ? await ensureProvider({ llm, settings, models: catalog.models })
-        : await refreshProviderModels({ llm, settings, models: catalog.models })
+        ? await ensureProvider({ llm, settings, models })
+        : await refreshProviderModels({ llm, settings, models })
       return { ok: true, result, status: await statusSnapshot() }
     } catch (error) {
       throw toHttpError(error)
@@ -658,7 +1417,6 @@ export function apply(ctx) {
   // Routes are registered synchronously; handlers await the state load through
   // the state store's own serialized accessors.
   registerRoutes(ctx, {
-    getConnection: () => service(ctx, 'connection'),
     onError: (error) => { warn('route failed', error) },
     routes: [
       {
@@ -695,6 +1453,30 @@ export function apply(ctx) {
             const body = await readJsonObject(req, MAX_BODY_BYTES)
             await updateSettings(body)
             sendJson(res, 200, { ok: true, status: await statusSnapshot() })
+          } catch (error) {
+            throw toHttpError(error)
+          }
+        },
+      },
+      {
+        method: 'POST',
+        path: ROUTES.prefs,
+        handler: async (req, res) => {
+          try {
+            const body = await readJsonObject(req, MAX_BODY_BYTES)
+            sendJson(res, 200, await updatePrefs(body))
+          } catch (error) {
+            throw toHttpError(error)
+          }
+        },
+      },
+      {
+        method: 'POST',
+        path: ROUTES.alerts,
+        handler: async (req, res) => {
+          try {
+            const body = await readJsonObject(req, MAX_BODY_BYTES)
+            sendJson(res, 200, await updateAlerts(body))
           } catch (error) {
             throw toHttpError(error)
           }
@@ -787,10 +1569,26 @@ export function apply(ctx) {
     }
     const credential = await describeCredential()
     if (credential.configured && !disposed) {
+      activateRuntime({ immediate: true })
       try {
-        scheduler.start({ immediate: true })
+        await reconcileProviderSelection()
       } catch (error) {
-        warn('scheduler start failed', error)
+        warn('startup provider selection sync failed', error)
+      }
+      applyWatcher()
+      const account = currentState()?.account
+      const fetchedAt = account !== null && account !== undefined && typeof account.fetchedAt === 'string'
+        ? Date.parse(account.fetchedAt)
+        : Number.NaN
+      const access = storedModelAccess()
+      if (!Number.isFinite(fetchedAt)
+        || Date.now() - fetchedAt > 6 * 60 * 60 * 1000
+        || access === false) {
+        void refreshAccount().then((fresh) => {
+          if (fresh !== null && modelAccessOf(fresh) !== false) {
+            void reconcileProviderSelection()
+          }
+        })
       }
     }
   })()
@@ -799,10 +1597,19 @@ export function apply(ctx) {
   ctx.effect(() => () => {
     disposed = true
     pollAbort.abort()
+    for (const timer of usageStreamRefreshTimers.values()) {
+      try { clearTimeout(timer) } catch { /* timers may already have fired */ }
+    }
+    usageStreamRefreshTimers.clear()
     try {
       scheduler.stop()
     } catch {
       // A stopped scheduler is already clean.
+    }
+    try {
+      catalogWatcher.stop()
+    } catch {
+      // A stopped watcher is already clean.
     }
     void store.close().catch((error) => { warn('state close failed', error) })
   }, 'opencode-go lifecycle')

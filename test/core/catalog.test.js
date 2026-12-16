@@ -13,8 +13,12 @@ import {
 } from '../../lib/constants.js'
 import {
   chatModels,
+  computeNewModels,
+  effectiveModelAt,
   fetchCatalog,
   findModel,
+  isWithinNewWindow,
+  mergeCatalogState,
   normalizeCatalog,
   toProviderModels,
   toUiModels,
@@ -274,4 +278,229 @@ test('findModel performs an exact id lookup', () => {
   assert.equal(findModel(models, 'opencode-go/son'), undefined)
   assert.equal(findModel(null, 'x'), undefined)
   assert.equal(findModel(models, undefined), undefined)
+})
+
+test('normalizeCatalog keeps release dates, status and multiplier factors', () => {
+  const { models } = normalizeCatalog({
+    object: 'list',
+    data: [
+      {
+        id: 'released',
+        type: 'chat',
+        release_date: '2026-12-06',
+        last_updated: '2026-12-07',
+        status: 'beta',
+        cost: { text: { input: { price: 2 }, output: { price: 8 } }, multipliers: [{ factor: 0.5 }, { factor: 2 }] },
+      },
+      { id: 'bad-date', type: 'chat', release_date: '06/12/2026' },
+    ],
+  })
+  const released = models[0]
+  assert.equal(released.releaseDate, '2026-12-06')
+  assert.equal(released.status, 'beta')
+  assert.deepEqual(released.multiplierFactors, [0.5, 2])
+  const bad = models[1]
+  assert.equal(bad.releaseDate, null)
+  assert.deepEqual(bad.multiplierFactors, [])
+})
+
+test('normalizeCatalog keeps release_date but ignores last_updated', () => {
+  const { models } = normalizeCatalog({
+    object: 'list',
+    data: [
+      { id: 'released', type: 'chat', release_date: '2026-12-06', last_updated: '2026-12-07' },
+      { id: 'edited-only', type: 'chat', last_updated: '2026-11-30' },
+    ],
+  })
+  assert.equal(models[0].releaseDate, '2026-12-06')
+  // A metadata edit must not look like a release.
+  assert.equal(models[1].releaseDate, null)
+})
+
+test('toUiModels derives discount, peak factor and NEW state', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z')
+  const { models } = normalizeCatalog({
+    object: 'list',
+    data: [
+      {
+        id: 'discounted',
+        type: 'chat',
+        release_date: '2026-10-01',
+        cost: { text: { input: { price: 0.2 }, output: { price: 1 } }, multipliers: [{ factor: 0.5 }] },
+      },
+      {
+        id: 'peaked',
+        type: 'chat',
+        release_date: '2026-10-01',
+        cost: { text: { input: { price: 0.15 }, output: { price: 0.6 } }, multipliers: [{ factor: 2 }] },
+      },
+      { id: 'fresh', type: 'chat', release_date: '2026-12-10' },
+      { id: 'unseen-date', type: 'chat' },
+    ],
+  })
+  const rows = toUiModels(chatModels(models), 'go', {
+    now,
+    newWindowDays: 7,
+    seen: { 'unseen-date': '2026-12-09T10:00:00.000Z' },
+  })
+  const byId = new Map(rows.map(row => [row.id, row]))
+  assert.deepEqual(byId.get('discounted').discount, { factor: 0.5, input: 0.1, output: 0.5 })
+  assert.equal(byId.get('discounted').peakFactor, null)
+  assert.equal(byId.get('discounted').new, false)
+  assert.equal(byId.get('peaked').discount, null)
+  assert.equal(byId.get('peaked').peakFactor, 2)
+  assert.equal(byId.get('peaked').peak.factor, 2)
+  assert.equal(byId.get('fresh').new, true)
+  assert.equal(byId.get('fresh').releaseDate, '2026-12-10')
+  assert.equal(byId.get('unseen-date').new, true)
+  assert.equal(byId.get('unseen-date').firstSeenAt, '2026-12-09T10:00:00.000Z')
+})
+
+test('toUiModels exposes the official peak schedule and peak prices', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z')
+  const { models } = normalizeCatalog({
+    object: 'list',
+    data: [{
+      id: 'peaked',
+      type: 'chat',
+      cost: {
+        text: { input: { price: 0.15 }, output: { price: 0.6 } },
+        multipliers: [{
+          factor: 2,
+          when: {
+            utc_days: { in: ['mon', 'tue', 'wed', 'thu', 'fri'] },
+            any: [
+              { all: [{ utc_hours: { gte: '01:00' } }, { utc_hours: { lt: '04:00' } }] },
+              { all: [{ utc_hours: { gte: '06:00' } }, { utc_hours: { lt: '10:00' } }] },
+            ],
+          },
+        }],
+      },
+    }],
+  })
+  const rows = toUiModels(chatModels(models), 'go', { now, newWindowDays: 7 })
+  assert.deepEqual(rows[0].peak, {
+    factor: 2,
+    days: ['mon', 'tue', 'wed', 'thu', 'fri'],
+    ranges: [['01:00', '04:00'], ['06:00', '10:00']],
+    input: 0.3,
+    output: 1.2,
+  })
+})
+
+test('computeNewModels honors the 1/7/31 day window boundaries', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z')
+  const { models } = normalizeCatalog({
+    object: 'list',
+    data: [
+      { id: 'one-day', type: 'chat', release_date: '2026-12-12' },
+      { id: 'seven-day', type: 'chat', release_date: '2026-12-06' },
+      { id: 'thirty-day', type: 'chat', release_date: '2026-11-13' },
+      { id: 'old', type: 'chat', release_date: '2026-01-01' },
+    ],
+  })
+  const chats = chatModels(models)
+  const ids = (windowDays) => computeNewModels(chats, { now, newWindowDays: windowDays }).map(model => model.id)
+  assert.deepEqual(ids(1), ['one-day'])
+  assert.deepEqual(ids(7), ['one-day', 'seven-day'])
+  assert.deepEqual(ids(31), ['one-day', 'seven-day', 'thirty-day'])
+  assert.deepEqual(ids(1), ['one-day'])
+  // Newest first, and the result is bounded.
+  assert.equal(computeNewModels(chats, { now, newWindowDays: 31 })[0].id, 'one-day')
+  assert.equal(computeNewModels(chats, { now, newWindowDays: 31 })[0].at, '2026-12-12T00:00:00.000Z')
+  const many = Array.from({ length: 80 }, (_, index) => ({
+    id: `fresh-${index}`,
+    type: 'chat',
+    releaseDate: '2026-12-12',
+  }))
+  assert.ok(computeNewModels(many, { now, newWindowDays: 7 }).length <= 50)
+})
+
+test('effectiveModelAt prefers the release date and falls back to first sighting', () => {
+  assert.equal(
+    effectiveModelAt({ id: 'a', releaseDate: '2026-12-01' }, { a: '2026-12-02T00:00:00.000Z' }),
+    Date.parse('2026-12-01T00:00:00.000Z'),
+  )
+  assert.equal(
+    effectiveModelAt({ id: 'b', releaseDate: null }, { b: '2026-12-02T00:00:00.000Z' }),
+    Date.parse('2026-12-02T00:00:00.000Z'),
+  )
+  assert.equal(effectiveModelAt({ id: 'c' }, {}), null)
+  assert.equal(effectiveModelAt(null), null)
+})
+
+test('isWithinNewWindow treats a slightly future date as new and rejects garbage', () => {
+  const now = Date.parse('2026-12-13T00:00:00.000Z')
+  assert.equal(isWithinNewWindow(now + 60_000, now, 1), true)
+  assert.equal(isWithinNewWindow(now + 3 * 86_400_000, now, 31), false)
+  assert.equal(isWithinNewWindow(now - 2 * 86_400_000, now, 1), false)
+  assert.equal(isWithinNewWindow(Number.NaN, now, 1), false)
+  assert.equal(isWithinNewWindow(now, now, 0), true)
+})
+
+test('mergeCatalogState records a baseline so a first install never marks models new', () => {
+  const now = new Date('2026-12-13T10:00:00.000Z')
+  const stamp = now.toISOString()
+  const models = normalizeCatalog({
+    object: 'list',
+    data: [
+      { id: 'a', type: 'chat' },
+      { id: 'b', type: 'chat' },
+      { id: 'embed', type: 'embedding' },
+    ],
+  }).models
+  const fresh = mergeCatalogState({}, { fetchedAt: stamp, models }, now)
+  assert.deepEqual(Array.from(fresh.prefs.selected), ['a', 'b'])
+  assert.deepEqual(fresh.prefs.columns, ['cost', 'context', 'maxOutput', 'input', 'reasoning'])
+  assert.equal(fresh.prefs.catalogExpanded, false)
+  assert.deepEqual(fresh.catalog.seen, { a: stamp, b: stamp })
+  assert.equal(fresh.catalog.baselineAt, stamp)
+
+  // Baseline sightings are not release signals: a date-less model stays old.
+  const baselineRows = toUiModels(models, 'go', {
+    now: now.getTime(),
+    newWindowDays: 7,
+    seen: fresh.catalog.seen,
+    baselineAt: fresh.catalog.baselineAt,
+  })
+  assert.ok(baselineRows.every(row => row.new === false))
+  assert.deepEqual(computeNewModels(models, {
+    now: now.getTime(),
+    newWindowDays: 7,
+    seen: fresh.catalog.seen,
+    baselineAt: fresh.catalog.baselineAt,
+  }), [])
+
+  // Later fetches never mutate the selection, and a newly discovered id is
+  // stamped with the current time so it becomes "new and unselected".
+  const state = {
+    prefs: {
+      selected: ['a'],
+      columns: ['price', 'context', 'maxOutput', 'input', 'reasoning'],
+      catalogExpanded: true,
+    },
+    catalog: { seen: fresh.catalog.seen, baselineAt: fresh.catalog.baselineAt },
+  }
+  const later = new Date('2026-12-14T10:00:00.000Z')
+  const laterStamp = later.toISOString()
+  const withNew = normalizeCatalog({
+    object: 'list',
+    data: [...models.map(model => ({ id: model.id, type: model.type })), { id: 'fresh', type: 'chat' }],
+  }).models
+  const patch = mergeCatalogState(state, { fetchedAt: laterStamp, models: withNew }, later)
+  assert.equal(Object.prototype.hasOwnProperty.call(patch, 'prefs'), false)
+  assert.equal(patch.catalog.seen.a, stamp)
+  assert.equal(patch.catalog.seen.fresh, laterStamp)
+  assert.equal(patch.catalog.baselineAt, stamp)
+  const newRows = computeNewModels(withNew, {
+    now: later.getTime(),
+    newWindowDays: 7,
+    seen: patch.catalog.seen,
+    baselineAt: patch.catalog.baselineAt,
+  })
+  assert.deepEqual(Array.from(newRows, row => row.id), ['fresh'])
+
+  // A first load that happens after the user cleared everything keeps `[]`.
+  const cleared = mergeCatalogState({ prefs: { selected: [], columns: [], catalogExpanded: false } }, { fetchedAt: stamp, models }, now)
+  assert.equal(Object.prototype.hasOwnProperty.call(cleared, 'prefs'), false)
 })

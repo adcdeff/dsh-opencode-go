@@ -182,6 +182,7 @@ test('providerStatus reports configuration and endpoint drift', () => {
   const status = providerStatus({ llm: fakeLlm(), settings })
   assert.equal(status.configured, true)
   assert.equal(status.modelCount, 2)
+  assert.deepEqual(status.modelIds, ['a', 'b'])
   assert.equal(status.endpointOfficial, true)
 
   settings.snapshot()[PROVIDER_ID].baseURL = 'https://example.invalid/v1'

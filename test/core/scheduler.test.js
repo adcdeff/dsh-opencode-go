@@ -154,13 +154,17 @@ test('start({immediate:true}) polls once and getState reports the snapshot', asy
   assert.equal(snapshots.length, 1)
   const state = scheduler.getState()
   assert.deepEqual(Object.keys(state).sort(), [
+    'authStopped',
     'inflight',
     'lastFailure',
     'lastPollAt',
     'lastSuccessAt',
     'nextPollAt',
     'polling',
+    'started',
   ])
+  assert.equal(state.started, true)
+  assert.equal(state.authStopped, false)
   assert.equal(state.inflight, 0)
   assert.equal(state.polling, false)
   assert.equal(state.lastPollAt, clock.now())
@@ -465,6 +469,44 @@ test('a throwing onSnapshot callback does not break the polling loop', async () 
   assert.equal(calls.length, 1)
   scheduler.noteActivityStart()
   await clock.advance(5_000)
+  assert.equal(calls.length, 2)
+  scheduler.stop()
+})
+
+test('requestRefresh bypasses the manual cooldown, coalesces concurrent callers, and arms no timer', async () => {
+  const clock = new FakeClock()
+  const { scheduler, calls } = harness({ clock })
+  await scheduler.start()
+  assert.equal(calls.length, 1)
+  assert.equal(clock.pendingCount, 0, 'start without activity must not arm an automatic tick')
+
+  await scheduler.refreshNow()
+  assert.equal(calls.length, 2)
+  const first = scheduler.requestRefresh({ trigger: 'turn-end' })
+  const second = scheduler.requestRefresh({ trigger: 'dialog-open' })
+  assert.equal(first, second, 'concurrent event refreshes must share one in-flight poll')
+  await first
+  assert.equal(calls.length, 3, 'manual cooldown must not block event triggers or duplicate the poll')
+  assert.equal(clock.pendingCount, 0, 'event refresh must not leave an active/idle timer behind')
+  assert.equal(scheduler.getState().started, true)
+  scheduler.stop()
+})
+
+test('requestRefresh respects retry-after after a rate-limited poll', async () => {
+  const clock = new FakeClock()
+  const { scheduler, calls } = harness({
+    clock,
+    responses: [failure(ERRORS.RATE_LIMITED, { retryAfterMs: 30_000 })],
+  })
+  await scheduler.start()
+  assert.equal(calls.length, 1)
+  const skipped = await scheduler.requestRefresh({ trigger: 'turn-end' })
+  assert.equal(skipped.ok, false)
+  assert.equal(skipped.failure.code, ERRORS.RATE_LIMITED)
+  assert.equal(calls.length, 1, 'event refresh must not hammer a rate-limited endpoint')
+  clock.time += 30_001
+  const recovered = await scheduler.requestRefresh({ trigger: 'turn-end' })
+  assert.equal(recovered.ok, true)
   assert.equal(calls.length, 2)
   scheduler.stop()
 })

@@ -17,6 +17,18 @@ import {
 const NOW = new Date('2026-11-21T10:00:00.000Z')
 const DAY_MS = 86_400_000
 
+test('recordUsage rejects prototype-polluting model ids', () => {
+  const ledger = emptyLedger()
+  for (const model of ['__proto__', 'constructor', 'prototype']) {
+    recordUsage(ledger, { model, at: NOW, usage: {} })
+  }
+  assert.deepEqual(ledger.days, {})
+  assert.deepEqual(ledger.lastUsed, {})
+  // The global prototype must be untouched.
+  assert.equal({}.requests, undefined)
+  assert.equal(Object.prototype.requests, undefined)
+})
+
 /**
  * @param {number} daysAgo - offset from NOW.
  * @returns {Date} timestamp.

@@ -1,6 +1,6 @@
 {
   "name": "dsh-opencode-go",
-  "version": "0.1.0",
+  "version": "0.3.4",
   "private": true,
   "description": "OpenCode Go subscription usage and native model provider for DeepSeek Harness.",
   "type": "module",
@@ -32,7 +32,8 @@
   },
   "license": "MIT",
   "engines": {
-    "node": ">=22"
+    "node": ">=22",
+    "dsh": "^0.3.0-rc.1"
   },
   "dsh": {
     "bundle": {

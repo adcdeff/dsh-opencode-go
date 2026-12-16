@@ -1,10 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
-import { apply } from '../index.js'
+import { apply, inject } from '../index.js'
+import { CREDENTIAL_REF, PROVIDER_ID } from '../lib/constants.js'
 
 /** Fake response object used to invoke registered route handlers. */
 function response() {
@@ -61,6 +62,9 @@ function settingsService() {
   }
 }
 
+/** Admitted owner Peer used by route tests. */
+const OWNER_PEER = Object.freeze({ principal: Object.freeze({ kind: 'owner' }) })
+
 /** Fake Host context capturing routes, listeners and effects. */
 function fakeContext({ configured = false } = {}) {
   const routes = new Map()
@@ -83,8 +87,9 @@ function fakeContext({ configured = false } = {}) {
     logger: { warn() {}, info() {}, debug() {} },
     webServer: {
       register(route) {
+        assert.equal(route.auth, 'required')
         assert.equal(routes.has(route.path), false, `duplicate route ${route.path}`)
-        routes.set(route.path, route.handler)
+        routes.set(route.path, (req, res, peer = OWNER_PEER) => route.handler(req, res, peer))
         return () => { routes.delete(route.path) }
       },
     },
@@ -111,7 +116,6 @@ function fakeContext({ configured = false } = {}) {
           },
         }
       }
-      if (name === 'connection') return { requestRejection: () => undefined }
       return undefined
     },
   }
@@ -133,6 +137,8 @@ test('apply wires routes and serves status/detail/settings/ledger without a key'
     assert.ok(fake.routes.has('/opencode-go/detail'))
     assert.ok(fake.routes.has('/opencode-go/key'))
     assert.ok(fake.routes.has('/opencode-go/settings'))
+    assert.ok(fake.routes.has('/opencode-go/prefs'))
+    assert.ok(fake.routes.has('/opencode-go/alerts'))
     assert.ok(fake.routes.has('/opencode-go/refresh'))
     assert.ok(fake.routes.has('/opencode-go/provider'))
     assert.ok(fake.routes.has('/opencode-go/export'))
@@ -149,6 +155,16 @@ test('apply wires routes and serves status/detail/settings/ledger without a key'
     assert.equal(status.plan, 'go')
     assert.equal(status.provider.configured, false)
     assert.equal(status.usage, null)
+    assert.deepEqual(status.newModels, [])
+    assert.equal(status.newModelCount, 0)
+    assert.deepEqual(status.alerts, [])
+    assert.equal(status.account, null)
+    assert.deepEqual(status.catalogSettings, {
+      autoRefresh: true,
+      intervalMs: 3_600_000,
+      newWindowDays: 7,
+      alertSound: true,
+    })
     assert.equal(JSON.stringify(status).includes('oc_sk_test_placeholder_value'), false)
 
     const detailRes = response()
@@ -158,8 +174,12 @@ test('apply wires routes and serves status/detail/settings/ledger without a key'
     assert.equal(detail.ok, true)
     assert.deepEqual(detail.models, [])
     assert.equal(detail.ledger.byModel && Object.keys(detail.ledger.byModel).length, 0)
-    assert.equal(detail.manualSetup.providerId, 'opencode-go')
-    assert.equal(detail.manualSetup.baseURL, 'https://opencode.ai/inference/go/openai/v1')
+    assert.deepEqual(detail.prefs, {
+      selected: [],
+      columns: ['cost', 'context', 'maxOutput', 'input', 'reasoning'],
+      catalogExpanded: false,
+    })
+    assert.ok(!('manualSetup' in detail))
 
     const settingsRes = response()
     await fake.routes.get('/opencode-go/settings')(request({
@@ -183,6 +203,74 @@ test('apply wires routes and serves status/detail/settings/ledger without a key'
     }), badSettingsRes)
     assert.equal(badSettingsRes.statusCode, 400)
 
+    const catalogSettingsRes = response()
+    await fake.routes.get('/opencode-go/settings')(request({
+      method: 'POST',
+      body: {
+        catalogAutoRefresh: false,
+        catalogIntervalMs: 360_000,
+        newWindowDays: 31,
+        alertSound: false,
+      },
+    }), catalogSettingsRes)
+    assert.equal(catalogSettingsRes.statusCode, 200)
+    const catalogStatusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), catalogStatusRes)
+    assert.deepEqual(JSON.parse(catalogStatusRes.body).catalogSettings, {
+      autoRefresh: false,
+      intervalMs: 360_000,
+      newWindowDays: 31,
+      alertSound: false,
+    })
+
+    const badCatalogSettingsRes = response()
+    await fake.routes.get('/opencode-go/settings')(request({
+      method: 'POST',
+      body: { catalogIntervalMs: 1_000 },
+    }), badCatalogSettingsRes)
+    assert.equal(badCatalogSettingsRes.statusCode, 400)
+
+    const prefsRes = response()
+    await fake.routes.get('/opencode-go/prefs')(request({
+      method: 'POST',
+      body: { selected: ['not-in-catalog', 42, 'also-missing'], columns: ['price', 'nope'], catalogExpanded: true },
+    }), prefsRes)
+    assert.equal(prefsRes.statusCode, 200)
+    const prefsBody = JSON.parse(prefsRes.body)
+    assert.deepEqual(prefsBody.prefs.selected, [])
+    assert.deepEqual(prefsBody.prefs.columns, ['cost', 'context', 'maxOutput', 'input', 'reasoning'])
+    assert.equal(prefsBody.prefs.catalogExpanded, true)
+
+    const emptyApplyRes = response()
+    await fake.routes.get('/opencode-go/prefs')(request({
+      method: 'POST',
+      body: { selected: [], applyProvider: true },
+    }), emptyApplyRes)
+    assert.equal(emptyApplyRes.statusCode, 200)
+    assert.deepEqual(JSON.parse(emptyApplyRes.body).warnings, ['selection-empty'])
+
+    const badPrefsRes = response()
+    await fake.routes.get('/opencode-go/prefs')(request({
+      method: 'POST',
+      body: { selected: 'nope' },
+    }), badPrefsRes)
+    assert.equal(badPrefsRes.statusCode, 400)
+
+    const alertsRes = response()
+    await fake.routes.get('/opencode-go/alerts')(request({
+      method: 'POST',
+      body: { dismiss: 'rolling', markSounded: ['rolling', 'bogus'] },
+    }), alertsRes)
+    assert.equal(alertsRes.statusCode, 200)
+    assert.deepEqual(JSON.parse(alertsRes.body), { ok: true, alerts: [] })
+
+    const badAlertRes = response()
+    await fake.routes.get('/opencode-go/alerts')(request({
+      method: 'POST',
+      body: { dismiss: 'hourly' },
+    }), badAlertRes)
+    assert.equal(badAlertRes.statusCode, 400)
+
     const clearRes = response()
     await fake.routes.get('/opencode-go/ledger/clear')(request({ method: 'POST', body: {} }), clearRes)
     assert.equal(clearRes.statusCode, 200)
@@ -196,6 +284,291 @@ test('apply wires routes and serves status/detail/settings/ledger without a key'
     }
     await new Promise(resolve => setTimeout(resolve, 50))
   } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('startup reconciles the DSH provider models with the saved selection', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-startup-sync-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  const now = new Date().toISOString()
+  const state = {
+    version: 1,
+    prefs: {
+      selected: ['model-a'],
+      columns: ['cost', 'context', 'maxOutput', 'input', 'reasoning'],
+      catalogExpanded: false,
+      newNoticeAck: [],
+    },
+    catalog: {
+      fetchedAt: now,
+      models: [
+        { id: 'model-a', type: 'chat', name: 'Model A' },
+        { id: 'model-b', type: 'chat', name: 'Model B' },
+      ],
+      seen: {},
+    },
+    usage: null,
+    ledger: { days: {}, lastUsed: {} },
+    account: null,
+    alerts: { ack: {}, sound: {} },
+    updatedAt: now,
+  }
+  await mkdir(join(home, 'opencode-go'), { recursive: true })
+  await writeFile(join(home, 'opencode-go', 'state-test.json'), JSON.stringify(state), 'utf8')
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.endsWith('/usage')) {
+      return new Response(JSON.stringify({
+        usage: {
+          rolling: { status: 'ok', percent: 1, resetsAt: now },
+          weekly: { status: 'ok', percent: 2, resetsAt: now },
+          monthly: { status: 'ok', percent: 3, resetsAt: now },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (text.endsWith('/me')) {
+      return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error(`unexpected URL ${text}`)
+  }
+  try {
+    const fake = fakeContext({ configured: true })
+    apply(fake.ctx)
+    await new Promise(resolve => setTimeout(resolve, 150))
+    const provider = fake.settings.state.providers[PROVIDER_ID]
+    assert.ok(provider, 'startup reconciliation must create the provider')
+    assert.deepEqual(provider.models.map(model => model.id), ['model-a'])
+    assert.equal(provider.apiKeyEnv, 'OPENCODE_GO_API_KEY')
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* cleanup is best effort */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('inject waits for credentials and status self-heals a missed startup', async () => {
+  assert.equal(inject.includes('credentials'), true)
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-late-credentials-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  let usageCalls = 0
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.endsWith('/usage')) {
+      usageCalls++
+      return new Response(JSON.stringify({
+        usage: {
+          rolling: { status: 'ok', percent: 1, resetsAt: '2026-12-14T20:00:00.000Z' },
+          weekly: { status: 'ok', percent: 2, resetsAt: '2026-12-21T00:00:00.000Z' },
+          monthly: { status: 'ok', percent: 3, resetsAt: '2027-01-11T00:00:00.000Z' },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (text.endsWith('/models')) {
+      return new Response(JSON.stringify({ object: 'list', data: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    throw new Error(`unexpected URL ${text}`)
+  }
+  try {
+    const fake = fakeContext({ configured: true })
+    const originalGet = fake.ctx.get
+    let credentialsAvailable = false
+    fake.ctx.get = (name) => (
+      name === 'credentials' && !credentialsAvailable
+        ? undefined
+        : originalGet.call(fake.ctx, name)
+    )
+    apply(fake.ctx)
+    await new Promise(resolve => setTimeout(resolve, 80))
+    assert.equal(usageCalls, 0, 'no automatic poll while credentials is unavailable')
+
+    credentialsAvailable = true
+    const statusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), statusRes)
+    assert.equal(statusRes.statusCode, 200)
+    const status = JSON.parse(statusRes.body)
+    assert.equal(status.configured, true)
+    assert.equal(status.scheduler.started, true)
+    await new Promise(resolve => setTimeout(resolve, 120))
+    assert.ok(usageCalls >= 1, 'status should activate the usage scheduler')
+
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('credentials/reference-updated activates runtime for an externally available key', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-credential-event-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  let usageCalls = 0
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.endsWith('/usage')) {
+      usageCalls++
+      return new Response(JSON.stringify({
+        usage: {
+          rolling: { status: 'ok', percent: 1, resetsAt: '2026-12-14T20:00:00.000Z' },
+          weekly: { status: 'ok', percent: 2, resetsAt: '2026-12-21T00:00:00.000Z' },
+          monthly: { status: 'ok', percent: 3, resetsAt: '2027-01-11T00:00:00.000Z' },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error(`unexpected URL ${text}`)
+  }
+  try {
+    const fake = fakeContext({ configured: true })
+    const originalGet = fake.ctx.get
+    let credentialsAvailable = false
+    fake.ctx.get = (name) => (
+      name === 'credentials' && !credentialsAvailable
+        ? undefined
+        : originalGet.call(fake.ctx, name)
+    )
+    apply(fake.ctx)
+    await new Promise(resolve => setTimeout(resolve, 80))
+    assert.equal(usageCalls, 0)
+    credentialsAvailable = true
+    const listeners = fake.listeners.get('credentials/reference-updated') ?? []
+    assert.equal(listeners.length, 1)
+    for (const listener of listeners) listener(CREDENTIAL_REF)
+    await new Promise(resolve => setTimeout(resolve, 150))
+    assert.ok(usageCalls >= 1, 'credential event should start the scheduler')
+
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('agent turn end refreshes usage once; dialog open bypasses the manual cooldown; diagnostics persist', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-event-refresh-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  let usageCalls = 0
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.endsWith('/usage')) {
+      usageCalls++
+      return new Response(JSON.stringify({
+        usage: {
+          rolling: { status: 'ok', percent: 1, resetsAt: '2026-12-14T20:00:00.000Z' },
+          weekly: { status: 'ok', percent: 2, resetsAt: '2026-12-21T00:00:00.000Z' },
+          monthly: { status: 'ok', percent: 3, resetsAt: '2027-01-11T00:00:00.000Z' },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error(`unexpected URL ${text}`)
+  }
+  try {
+    const fake = fakeContext({ configured: true })
+    apply(fake.ctx)
+    await new Promise(resolve => setTimeout(resolve, 120))
+    const baseline = usageCalls
+    assert.ok(baseline >= 1, 'startup should fetch once')
+
+    const trackers = fake.listeners.get('llm/stream') ?? []
+    assert.equal(trackers.length, 1)
+    const stream = trackers[0](
+      { provider: 'opencode-go', model: 'minimax-m4', sessionId: 'session-event-test' },
+      async function* () { yield { usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } },
+    )
+    for await (const _chunk of stream) { /* drain */ }
+    assert.equal(usageCalls, baseline, 'stream completion alone must not poll')
+
+    await new Promise(resolve => setTimeout(resolve, 1_200))
+    assert.equal(usageCalls, baseline + 1, 'the post-stream debounce should refresh once')
+    const statusListeners = fake.listeners.get('agent/status') ?? []
+    assert.ok(statusListeners.length >= 1)
+    for (const listener of statusListeners) {
+      listener({ agent: { id: 'session-event-test' }, status: 'idle' })
+    }
+    await new Promise(resolve => setTimeout(resolve, 120))
+    assert.equal(usageCalls, baseline + 1, 'idle after the stream debounce must not duplicate the poll')
+    let statusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), statusRes)
+    let status = JSON.parse(statusRes.body)
+    assert.equal(status.usageSync.lastTrigger, 'turn-end')
+    assert.equal(status.usageSync.lastError, null)
+    assert.ok(status.usageSync.recent.some(entry => entry.trigger === 'turn-end' && entry.ok === true))
+    assert.equal(status.fallbackMs, 300_000)
+
+    const manualRes = response()
+    await fake.routes.get('/opencode-go/refresh')(request({ method: 'POST', body: { target: 'usage' } }), manualRes)
+    assert.equal(manualRes.statusCode, 200)
+    const dialogRes = response()
+    await fake.routes.get('/opencode-go/refresh')(
+      request({ method: 'POST', body: { target: 'usage', trigger: 'dialog-open' } }),
+      dialogRes,
+    )
+    assert.equal(dialogRes.statusCode, 200, 'dialog-open must not be blocked by the manual cooldown')
+    assert.equal(usageCalls, baseline + 3)
+    statusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), statusRes)
+    status = JSON.parse(statusRes.body)
+    assert.equal(status.usageSync.lastTrigger, 'dialog-open')
+
+    const settingsRes = response()
+    await fake.routes.get('/opencode-go/settings')(
+      request({ method: 'POST', body: { fallbackMs: 0 } }),
+      settingsRes,
+    )
+    assert.equal(settingsRes.statusCode, 200)
+    statusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), statusRes)
+    assert.equal(JSON.parse(statusRes.body).fallbackMs, 0)
+
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    globalThis.fetch = previousFetch
     if (previousHome === undefined) delete process.env.DSH_HOME
     else process.env.DSH_HOME = previousHome
     if (previousProfile === undefined) delete process.env.DSH_PROFILE

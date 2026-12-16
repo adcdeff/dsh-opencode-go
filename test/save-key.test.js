@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { apply } from '../index.js'
-import { CHAT_BASE_URL, CREDENTIAL_REF, PROVIDER_ID } from '../lib/constants.js'
+import { ACCOUNT_URL, CHAT_BASE_URL, CREDENTIAL_REF, PROVIDER_ID } from '../lib/constants.js'
 
 /** Fake JSON response for the official endpoints. */
 function officialResponse(payload) {
@@ -29,6 +29,17 @@ function catalogPayload() {
       modalities: { input: ['text'] },
       go: { monthly_usage: { go: 200, 'go-plus': 400, 'go-teams': 205 }, featured: true },
     }],
+  }
+}
+
+/** Official `/me` payload for one permission preset. */
+function accountPayload(permissions, scopes) {
+  return {
+    workspace: { id: 'org_test', name: 'Personal' },
+    credential: { expires_at: '2027-01-01T00:00:00.000Z' },
+    effective_role: 'owner',
+    permissions,
+    scopes,
   }
 }
 
@@ -59,6 +70,9 @@ function request({ method = 'GET', body } = {}) {
 }
 
 /** Fake Host context with real-ish credentials/settings services. */
+/** Admitted owner Peer used by route tests. */
+const OWNER_PEER = Object.freeze({ principal: Object.freeze({ kind: 'owner' }) })
+
 function fakeContext() {
   const routes = new Map()
   const disposers = []
@@ -106,8 +120,9 @@ function fakeContext() {
     logger: { warn() {}, info() {}, debug() {} },
     webServer: {
       register(route) {
+        assert.equal(route.auth, 'required')
         assert.equal(routes.has(route.path), false)
-        routes.set(route.path, route.handler)
+        routes.set(route.path, (req, res, peer = OWNER_PEER) => route.handler(req, res, peer))
         return () => { routes.delete(route.path) }
       },
     },
@@ -127,7 +142,6 @@ function fakeContext() {
           },
         }
       }
-      if (name === 'connection') return { requestRejection: () => undefined }
       return undefined
     },
   }
@@ -160,6 +174,9 @@ test('saving a key verifies it, writes only the credential reference, and never 
       catalogCalls++
       return officialResponse(catalogPayload())
     }
+    if (text === ACCOUNT_URL) {
+      return officialResponse(accountPayload('restricted', ['models:read', 'models:request']))
+    }
     throw new Error(`unexpected URL ${text}`)
   }
   try {
@@ -176,6 +193,8 @@ test('saving a key verifies it, writes only the credential reference, and never 
     assert.equal(fake.credentialsState.key, sentinel)
     assert.ok(usageCalls >= 1)
     assert.ok(catalogCalls >= 1)
+    const saveBody = JSON.parse(keyRes.body)
+    assert.equal(saveBody.warnings.includes('model-access-missing'), false)
 
     const saved = fake.settingsState.providers[PROVIDER_ID]
     assert.ok(saved, 'provider entry must be written')
@@ -190,8 +209,10 @@ test('saving a key verifies it, writes only the credential reference, and never 
     await fake.routes.get('/opencode-go/status')(request(), statusRes)
     assert.equal(statusRes.statusCode, 200)
     assert.equal(statusRes.body.includes(sentinel), false)
-    assert.equal(JSON.parse(statusRes.body).configured, true)
-    assert.equal(JSON.parse(statusRes.body).usage.rolling.percent, 30)
+    const statusBody = JSON.parse(statusRes.body)
+    assert.equal(statusBody.configured, true)
+    assert.equal(statusBody.usage.rolling.percent, 30)
+    assert.equal(statusBody.account.modelAccess, true)
 
     const detailRes = response()
     await fake.routes.get('/opencode-go/detail')(request(), detailRes)
@@ -209,6 +230,153 @@ test('saving a key verifies it, writes only the credential reference, and never 
     assert.equal(stateText.includes(sentinel), false)
     assert.equal(stateText.includes('oc_sk_'), false)
     assert.ok(stateText.includes('glm-5.3'))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('a read-only key is saved for usage but never creates or rewrites the provider', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-readonly-key-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  const sentinel = 'oc_sk_READONLY_TEST_1234567890'
+  const existingProvider = {
+    displayName: 'OpenCode Go',
+    apiKeyEnv: CREDENTIAL_REF,
+    api: 'openai-completions',
+    baseURL: CHAT_BASE_URL,
+    models: [{ id: 'existing-model', name: 'Existing Model' }],
+  }
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text === 'https://opencode.ai/inference/go/v1/usage') {
+      return officialResponse({
+        usage: {
+          rolling: { status: 'ok', percent: 1, resetsAt: '2026-12-14T00:00:00.000Z' },
+          weekly: { status: 'ok', percent: 2, resetsAt: '2026-12-15T00:00:00.000Z' },
+          monthly: { status: 'ok', percent: 3, resetsAt: '2027-01-01T00:00:00.000Z' },
+        },
+      })
+    }
+    if (text === 'https://opencode.ai/inference/go/v1/models') {
+      return officialResponse(catalogPayload())
+    }
+    if (text === ACCOUNT_URL) {
+      return officialResponse(accountPayload('read', ['models:read', 'usage:read']))
+    }
+    throw new Error(`unexpected URL ${text}`)
+  }
+  try {
+    const fake = fakeContext()
+    fake.settingsState.providers[PROVIDER_ID] = structuredClone(existingProvider)
+    apply(fake.ctx)
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    const keyRes = response()
+    await fake.routes.get('/opencode-go/key')(request({ method: 'POST', body: { key: sentinel } }), keyRes)
+    assert.equal(keyRes.statusCode, 200)
+    const saved = JSON.parse(keyRes.body)
+    assert.equal(saved.ok, true)
+    assert.equal(saved.warnings.includes('model-access-missing'), true)
+    assert.equal(keyRes.body.includes(sentinel), false)
+    assert.deepEqual(
+      fake.settingsState.providers[PROVIDER_ID].models.map(model => model.id),
+      ['existing-model'],
+      'a read-only key must not rewrite an existing provider',
+    )
+
+    const statusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), statusRes)
+    assert.equal(statusRes.statusCode, 200)
+    const status = JSON.parse(statusRes.body)
+    assert.equal(status.account.permissions, 'read')
+    assert.equal(status.account.modelAccess, false)
+
+    const ensureRes = response()
+    await fake.routes.get('/opencode-go/provider')(
+      request({ method: 'POST', body: { action: 'ensure' } }),
+      ensureRes,
+    )
+    assert.equal(ensureRes.statusCode, 409)
+    assert.equal(JSON.parse(ensureRes.body).code, 'model-access-missing')
+
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 150))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('an account-check failure keeps the key, reports a warning, and marks access unknown', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-account-fail-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  const sentinel = 'oc_sk_ACCOUNT_FAIL_TEST_1234567890'
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text === 'https://opencode.ai/inference/go/v1/usage') {
+      return officialResponse({
+        usage: {
+          rolling: { status: 'ok', percent: 1, resetsAt: '2026-12-14T00:00:00.000Z' },
+          weekly: { status: 'ok', percent: 2, resetsAt: '2026-12-15T00:00:00.000Z' },
+          monthly: { status: 'ok', percent: 3, resetsAt: '2027-01-01T00:00:00.000Z' },
+        },
+      })
+    }
+    if (text === 'https://opencode.ai/inference/go/v1/models') {
+      return officialResponse(catalogPayload())
+    }
+    if (text === ACCOUNT_URL) {
+      return new Response('{}', {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    throw new Error(`unexpected URL ${text}`)
+  }
+  try {
+    const fake = fakeContext()
+    apply(fake.ctx)
+    await new Promise(resolve => setTimeout(resolve, 50))
+
+    const keyRes = response()
+    await fake.routes.get('/opencode-go/key')(request({ method: 'POST', body: { key: sentinel } }), keyRes)
+    assert.equal(keyRes.statusCode, 200)
+    const saved = JSON.parse(keyRes.body)
+    assert.equal(saved.ok, true)
+    assert.ok(saved.warnings.length > 0)
+    assert.equal(keyRes.body.includes(sentinel), false)
+
+    const statusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), statusRes)
+    assert.equal(statusRes.statusCode, 200)
+    const status = JSON.parse(statusRes.body)
+    assert.equal(status.configured, true)
+    assert.equal(status.account.failure.code, 'upstream-error')
+    assert.equal(status.account.modelAccess, null)
+
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 150))
   } finally {
     globalThis.fetch = previousFetch
     if (previousHome === undefined) delete process.env.DSH_HOME

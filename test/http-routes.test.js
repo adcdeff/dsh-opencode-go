@@ -5,7 +5,6 @@ import {
   HttpError,
   guarded,
   readJsonObject,
-  rejectUntrusted,
   safeMessage,
   sendJson,
 } from '../lib/http.js'
@@ -72,23 +71,6 @@ test('readJsonObject rejects a wrong media type, bad JSON, arrays, and oversize 
   )
 })
 
-test('rejectUntrusted answers the connection fence status before any handler', () => {
-  const res = response()
-  const rejected = rejectUntrusted(request({ method: 'GET' }), res, { requestRejection: () => 401 })
-  assert.equal(rejected, true)
-  assert.equal(res.statusCode, 401)
-  assert.equal(res.headersSent, true)
-})
-
-test('rejectUntrusted fails closed when the connection service is unavailable or has no fence', () => {
-  for (const connection of [undefined, {}, { requestRejection: undefined }]) {
-    const res = response()
-    const rejected = rejectUntrusted(request({ method: 'GET' }), res, connection)
-    assert.equal(rejected, true)
-    assert.equal(res.statusCode, 503)
-  }
-})
-
 test('guarded maps HttpError and unknown failures to stable envelopes', async () => {
   const first = response()
   await guarded(async () => { throw new HttpError(ERRORS.KEY_INVALID, 401) })(request(), first)
@@ -117,7 +99,7 @@ test('sendJson sets no-store JSON headers', () => {
   assert.deepEqual(JSON.parse(res.body), { ok: true })
 })
 
-test('registerRoutes authenticates and checks methods before the handler', async () => {
+test('registerRoutes declares required auth, admits only an owner Peer, and checks methods', async () => {
   const registrations = []
   const ctx = {
     webServer: {
@@ -132,7 +114,6 @@ test('registerRoutes authenticates and checks methods before the handler', async
   }
   let calls = 0
   registerRoutes(ctx, {
-    getConnection: () => ({ requestRejection: () => 401 }),
     onError: () => {},
     routes: [{
       method: 'GET',
@@ -144,34 +125,33 @@ test('registerRoutes authenticates and checks methods before the handler', async
     }],
   })
   assert.equal(registrations.length, 1)
+  assert.equal(registrations[0].auth, 'required')
 
-  const unauthorized = response()
-  await registrations[0].handler(request({ method: 'GET' }), unauthorized)
-  assert.equal(unauthorized.statusCode, 401)
+  const missingPeer = response()
+  await registrations[0].handler(request({ method: 'GET' }), missingPeer)
+  assert.equal(missingPeer.statusCode, 403)
+  assert.deepEqual(JSON.parse(missingPeer.body), { ok: false, code: ERRORS.FORBIDDEN })
   assert.equal(calls, 0)
 
-  // Swap the fence to authenticated and verify method enforcement.
-  registrations.length = 0
-  registerRoutes(ctx, {
-    getConnection: () => ({ requestRejection: () => undefined }),
-    onError: () => {},
-    routes: [{
-      method: 'GET',
-      path: '/opencode-go/test',
-      handler: async (_req, res) => {
-        calls++
-        sendJson(res, 200, { ok: true })
-      },
-    }],
-  })
+  const nonOwner = response()
+  await registrations[0].handler(
+    request({ method: 'GET' }),
+    nonOwner,
+    { principal: { kind: 'viewer' } },
+  )
+  assert.equal(nonOwner.statusCode, 403)
+  assert.equal(calls, 0)
+
+  const owner = { principal: { kind: 'owner' } }
   const wrongMethod = response()
-  await registrations[0].handler(request({ method: 'POST' }), wrongMethod)
+  await registrations[0].handler(request({ method: 'POST' }), wrongMethod, owner)
   assert.equal(wrongMethod.statusCode, 405)
   assert.equal(wrongMethod.headers.allow, 'GET')
   assert.equal(calls, 0)
 
   const allowed = response()
-  await registrations[0].handler(request({ method: 'GET' }), allowed)
+  await registrations[0].handler(request({ method: 'GET' }), allowed, owner)
   assert.equal(allowed.statusCode, 200)
+  assert.deepEqual(JSON.parse(allowed.body), { ok: true })
   assert.equal(calls, 1)
 })
