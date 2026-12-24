@@ -61,7 +61,7 @@ test('client.js loads as a lazy module and registers both slots', async () => {
   }
   const plugin = captured.factory(require)
   assert.deepEqual(required, ['react'])
-  assert.deepEqual([...plugin.inject], ['slots', 'locale'])
+  assert.deepEqual([...plugin.inject], ['slots', 'locale', 'uiSession:sessionStatus'])
   assert.equal(typeof plugin.apply, 'function')
 
   const registrations = []

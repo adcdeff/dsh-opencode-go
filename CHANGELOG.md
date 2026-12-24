@@ -2,6 +2,22 @@
 
 All notable changes to `dsh-opencode-go` are documented in this file. The format follows Keep a Changelog, and the project uses Semantic Versioning.
 
+## [0.4.0] - 2026-12-24
+
+Compatibility update for DeepSeek Harness `0.4.0-alpha.1`.
+
+### Changed
+
+- **DSH requirement.** `engines.dsh` is now `^0.4.0-alpha.1`, matching the installed DSH `0.4.0-alpha.1` prerelease line. DSH `0.3.x` and older are refused by the compatibility check; Node remains `>=22`.
+- **Session-status hook dependency.** The Client plugin now injects `uiSession:sessionStatus` and lists `@deepseek-ai/dsh-client-ui-session-status` in `dsh.client.inject`, so the `useSessionStatus` hook used for turn-end refreshes loads before the card and reloads with it, as required by the current DSH session-status package reference.
+
+### Compatibility
+
+- Verified against DSH `0.4.0-alpha.1` using the installed upgrade guide and package sources. The 0.4.0-alpha.1 guides were checked: associated service keys (the plugin uses no dotted associated keys; the new dependency uses `:`), event listener options (the plugin passes no boolean `prepend` argument), pi-ai 1.11 model catalog removals, and the 0.3.0-rc.4 credentials startup requirement (the plugin already injects `credentials`).
+- Host contracts used by the plugin remain compatible: `webServer.register` with `auth: 'required'` and an owner Peer, `settings.describe`/`mutate` path operations, the `llm-pi-ai` provider profile schema (`api: 'openai-completions'`, `baseURL`, explicit `models`), `llm-pi-ai/request-headers`, `llm/stream`, `credentials/reference-updated`, and `agent/status`.
+- The provider row already declares its wire protocol, endpoint and complete model rows, so the pi-ai 1.11 removal of built-in `opencode-go` catalog entries does not affect the plugin's dynamically fetched official model list.
+- The Client slots `sidebar.footer.action` and `shell.overlay` still exist with the same owner props (`wide` and an empty owner object), and `useSessionStatus` still exposes the running status map used by the card.
+
 ## [0.3.5] - 2026-12-24
 
 Security, credential-lifecycle, and quota-synchronization hardening after a full user/QA/security audit.

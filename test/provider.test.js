@@ -81,6 +81,21 @@ test('findPiAiNamespace uses the llm directory settings namespace', () => {
   })
 })
 
+test('findPiAiNamespace recognizes the DSH 0.4 dictionary entries beside the installed opencode-go catalog route', () => {
+  const llm = {
+    listConfigurableProviders() {
+      return [
+        { provider: 'opencode-go', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'opencode-go'], declared: false },
+        { provider: 'openai', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'openai'], declared: false },
+      ]
+    },
+  }
+  assert.deepEqual(findPiAiNamespace({ llm, settings: undefined }), {
+    settingsNs: 'llm-pi-ai',
+    entry: { provider: 'opencode-go', settingsNs: 'llm-pi-ai', settingsPath: ['providers', 'opencode-go'], declared: false },
+  })
+})
+
 test('findPiAiNamespace falls back to a providers settings schema', () => {
   const settings = fakeSettings()
   assert.deepEqual(findPiAiNamespace({ settings }), { settingsNs: 'llm-pi-ai' })

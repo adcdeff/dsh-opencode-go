@@ -25,7 +25,7 @@
 
 ## 安装
 
-要求 DSH 0.3.x（已验证 `0.3.0-rc.4`），并已挂载内置 `llm-pi-ai` 插件。
+要求 DSH 0.4.x（已验证 `0.4.0-alpha.1`），并已挂载内置 `llm-pi-ai` 插件。
 
 - 在 DSH 的 **Plugins → Add plugin** 中输入：
   ```

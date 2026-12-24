@@ -1,16 +1,16 @@
 # Security model
 
-This document describes the security properties of `dsh-opencode-go` as implemented for DSH `0.3.0-rc.1` (Web/Desktop HTTP UI). It covers what the plugin protects, how the OpenCode API key moves through the system, and what remains outside its control.
+This document describes the security properties of `dsh-opencode-go` as implemented for DSH `0.4.0-alpha.1` (Web/Desktop HTTP UI). It covers what the plugin protects, how the OpenCode API key moves through the system, and what remains outside its control.
 
 ## Supported versions
 
 | Component | Supported |
 | --- | --- |
-| `dsh-opencode-go` | 0.3.x |
-| DeepSeek Harness | `0.3.0-rc.4` is the compatibility floor and verified version; other 0.3.x builds are checked by `engines.dsh`, and 0.2.x is refused |
+| `dsh-opencode-go` | 0.4.x |
+| DeepSeek Harness | `0.4.0-alpha.1` is the compatibility floor and verified version; other 0.4.x builds are checked by `engines.dsh`, and 0.3.x and older are refused |
 | Node.js | 22+ (development and tests; the Host runs on DSH's runtime) |
 
-Security fixes land in the latest 0.3.x release. There is no LTS branch for older versions.
+Security fixes land in the latest 0.4.x release. There is no LTS branch for older versions.
 
 ## Scope and threat model
 

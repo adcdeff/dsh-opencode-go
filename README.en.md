@@ -25,7 +25,7 @@ View your OpenCode Go subscription usage inside DeepSeek Harness (DSH) and use O
 
 ## Install
 
-Requires DSH 0.3.x (verified with `0.3.0-rc.4`) with the built-in `llm-pi-ai` plugin mounted.
+Requires DSH 0.4.x (verified with `0.4.0-alpha.1`) with the built-in `llm-pi-ai` plugin mounted.
 
 - In DSH, open **Plugins → Add plugin** and enter:
   ```

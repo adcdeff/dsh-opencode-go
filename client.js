@@ -5289,7 +5289,9 @@ window.__ModuleLoader__.load({
     }
 
     const plugin = {
-      inject: ['slots', 'locale'],
+      // The card reads the root `useSessionStatus` hook; injecting its service
+      // keeps the card reloading with the hook and the server-side status table.
+      inject: ['slots', 'locale', 'uiSession:sessionStatus'],
       /**
        * Register the locale dictionaries, the sidebar card, the detail
        * overlay, and the background status poll.
