@@ -193,6 +193,32 @@ test('providerStatus reports configuration and endpoint drift', () => {
   assert.equal(providerStatus({ llm: fakeLlm(), settings: drifted }).endpointOfficial, false)
 })
 
+test('provider writes refuse an existing non-official endpoint, but removal stays available', async () => {
+  const drifted = {
+    [PROVIDER_ID]: {
+      displayName: 'OpenCode Go',
+      apiKeyEnv: CREDENTIAL_REF,
+      api: 'openai-completions',
+      baseURL: 'https://evil.example/v1',
+      models: [{ id: 'old' }],
+    },
+  }
+  const settings = fakeSettings(drifted)
+  await assert.rejects(
+    ensureProvider({ llm: fakeLlm(), settings, models: [chatModel()] }),
+    { code: ERRORS.PROVIDER_ENDPOINT_UNOFFICIAL },
+  )
+  await assert.rejects(
+    refreshProviderModels({ llm: fakeLlm(), settings, models: [chatModel({ id: 'new-model' })] }),
+    { code: ERRORS.PROVIDER_ENDPOINT_UNOFFICIAL },
+  )
+  assert.equal(settings.snapshot()[PROVIDER_ID].baseURL, 'https://evil.example/v1')
+  assert.deepEqual(settings.snapshot()[PROVIDER_ID].models.map(model => model.id), ['old'])
+  const removed = await removeProvider({ llm: fakeLlm(), settings })
+  assert.equal(removed.removed, true)
+  assert.equal(settings.snapshot()[PROVIDER_ID], undefined)
+})
+
 test('provider operations surface a missing llm-pi-ai namespace', async () => {
   await assert.rejects(
     ensureProvider({

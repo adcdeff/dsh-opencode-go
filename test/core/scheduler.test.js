@@ -298,7 +298,7 @@ test('refreshNow enforces the manual cooldown and works while idle', async () =>
   assert.equal(calls.length, 1)
   const blocked = await scheduler.refreshNow()
   assert.equal(blocked.ok, false)
-  assert.equal(blocked.failure.code, ERRORS.RATE_LIMITED)
+  assert.equal(blocked.failure.code, ERRORS.REFRESH_COOLDOWN)
   assert.ok(blocked.failure.retryAfterMs > 0)
   assert.ok(blocked.failure.retryAfterMs <= MANUAL_REFRESH_COOLDOWN_MS)
   assert.equal(calls.length, 1)
@@ -504,9 +504,32 @@ test('requestRefresh respects retry-after after a rate-limited poll', async () =
   assert.equal(skipped.ok, false)
   assert.equal(skipped.failure.code, ERRORS.RATE_LIMITED)
   assert.equal(calls.length, 1, 'event refresh must not hammer a rate-limited endpoint')
+  const dialog = await scheduler.requestRefresh({ trigger: 'dialog-open' })
+  assert.equal(dialog.ok, false)
+  assert.equal(dialog.failure.code, ERRORS.RATE_LIMITED)
+  assert.equal(calls.length, 1, 'opening the dialog must also respect retry-after')
   clock.time += 30_001
   const recovered = await scheduler.requestRefresh({ trigger: 'turn-end' })
   assert.equal(recovered.ok, true)
   assert.equal(calls.length, 2)
+  scheduler.stop()
+})
+
+test('start after stop clears a previous credential failure, backoff, and cooldown', async () => {
+  const clock = new FakeClock()
+  const { scheduler, calls } = harness({
+    clock,
+    responses: [failure(ERRORS.RATE_LIMITED, { retryAfterMs: 60_000 })],
+  })
+  const first = await scheduler.start()
+  assert.equal(first.ok, false)
+  assert.equal(calls.length, 1)
+  assert.equal(scheduler.getState().nextPollAt, null)
+  scheduler.stop()
+  await scheduler.start({ immediate: false })
+  const retried = await scheduler.requestRefresh({ trigger: 'dialog-open' })
+  assert.equal(retried.ok, true)
+  assert.equal(calls.length, 2)
+  assert.equal(scheduler.getState().lastFailure, null)
   scheduler.stop()
 })

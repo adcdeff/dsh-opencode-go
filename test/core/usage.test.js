@@ -142,6 +142,21 @@ test('fetchUsage requests the official URL and returns a normalized snapshot', a
   })
 })
 
+test('fetchUsage stamps fetchedAt when the response completes, not when it starts', async () => {
+  let current = new Date('2026-11-21T10:00:00.000Z')
+  let release
+  const response = new Promise((resolve) => { release = resolve })
+  const pending = fetchUsage({
+    token: 'sk-token',
+    fetchImpl: () => response,
+    now: () => current,
+  })
+  current = new Date('2026-11-21T10:00:07.000Z')
+  release(jsonResponse(DOCUMENTED_PAYLOAD))
+  const result = await pending
+  assert.equal(result.fetchedAt, '2026-11-21T10:00:07.000Z')
+})
+
 test('fetchUsage maps 401 to KEY_INVALID and 403 to SUBSCRIPTION_REQUIRED', async () => {
   await assert.rejects(
     fetchUsage({ token: 'sk', fetchImpl: () => new Response('nope', { status: 401 }) }),

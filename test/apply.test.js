@@ -576,3 +576,149 @@ test('agent turn end refreshes usage once; dialog open bypasses the manual coold
     await rm(home, { recursive: true, force: true })
   }
 })
+
+test('routes wait for state readiness before reading or writing preferences', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-ready-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  try {
+    await mkdir(join(home, 'opencode-go'), { recursive: true })
+    const seeded = {
+      version: 1,
+      settings: { plan: 'go', activeMs: 60_000, idleMs: 60_000 },
+      prefs: {
+        selected: ['model-a'],
+        columns: ['cost', 'context', 'maxOutput', 'input', 'reasoning'],
+        catalogExpanded: false,
+      },
+      catalog: {
+        fetchedAt: '2026-12-13T00:00:00.000Z',
+        models: [{
+          id: 'model-a',
+          name: 'Model A',
+          type: 'chat',
+          description: '',
+          contextWindow: 1000,
+          maxOutputTokens: 100,
+          input: ['text'],
+          reasoning: { supported: true, efforts: ['low'] },
+          tools: true,
+          cost: { input: 1, output: 2, cacheRead: null, cacheWrite: null, multipliers: null },
+          monthlyUsage: { go: 10, 'go-plus': 20, 'go-teams': 15 },
+          free: false,
+          featured: false,
+          privacy: { training: false, zdr: true, limitedRegions: false },
+          releaseDate: '2026-01-01',
+          status: null,
+          multiplierFactors: [],
+        }],
+        seen: { 'model-a': '2026-12-01T00:00:00.000Z' },
+      },
+      usage: null,
+      ledger: { days: {}, lastUsed: {} },
+      updatedAt: '2026-12-13T00:00:00.000Z',
+    }
+    await writeFile(join(home, 'opencode-go', 'state-test.json'), JSON.stringify(seeded), 'utf8')
+
+    const fake = fakeContext()
+    apply(fake.ctx)
+    // No sleep: an immediate early request must still observe loaded state.
+    const detailRes = response()
+    await fake.routes.get('/opencode-go/detail')(request(), detailRes)
+    assert.equal(detailRes.statusCode, 200)
+    const detail = JSON.parse(detailRes.body)
+    assert.equal(detail.models.length, 1)
+    assert.deepEqual(detail.prefs.selected, ['model-a'])
+
+    const prefsRes = response()
+    await fake.routes.get('/opencode-go/prefs')(request({
+      method: 'POST',
+      body: { selected: ['model-a'], applyProvider: false },
+    }), prefsRes)
+    assert.equal(prefsRes.statusCode, 200)
+    assert.deepEqual(JSON.parse(prefsRes.body).prefs.selected, ['model-a'])
+
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('a failed account refresh discards stale permissions and expiry', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-account-stale-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  let accountMode = 'ok'
+  globalThis.fetch = async (url) => {
+    const text = String(url)
+    if (text.endsWith('/v1/usage')) {
+      return new Response(JSON.stringify({
+        usage: {
+          rolling: { status: 'ok', percent: 1, resetsAt: '2026-12-24T20:00:00.000Z' },
+          weekly: { status: 'ok', percent: 2, resetsAt: '2026-12-28T00:00:00.000Z' },
+          monthly: { status: 'ok', percent: 3, resetsAt: '2027-01-11T00:00:00.000Z' },
+        },
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (text === 'https://opencode.ai/console/api/v2/me') {
+      if (accountMode === 'fail') return new Response('{}', { status: 500 })
+      return new Response(JSON.stringify({
+        workspace: { name: 'Work' },
+        credential: { expires_at: '2027-01-01T00:00:00.000Z' },
+        permissions: 'restricted',
+        scopes: ['models:request'],
+      }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    throw new Error(`unexpected URL ${text}`)
+  }
+  try {
+    const fake = fakeContext({ configured: true })
+    apply(fake.ctx)
+    await new Promise(resolve => setTimeout(resolve, 100))
+    let statusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), statusRes)
+    let status = JSON.parse(statusRes.body)
+    assert.equal(status.account.permissions, 'restricted')
+    assert.deepEqual(status.account.scopes, ['models:request'])
+
+    accountMode = 'fail'
+    const refreshRes = response()
+    await fake.routes.get('/opencode-go/refresh')(
+      request({ method: 'POST', body: { target: 'usage', trigger: 'dialog-open' } }),
+      refreshRes,
+    )
+    assert.equal(refreshRes.statusCode, 200)
+    await new Promise(resolve => setTimeout(resolve, 80))
+    statusRes = response()
+    await fake.routes.get('/opencode-go/status')(request(), statusRes)
+    status = JSON.parse(statusRes.body)
+    assert.equal(status.account.permissions, null)
+    assert.equal(status.account.expiresAt, null)
+    assert.equal(status.account.workspaceName, null)
+    assert.deepEqual(status.account.scopes, [])
+    assert.equal(status.account.failure.code, 'upstream-error')
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})

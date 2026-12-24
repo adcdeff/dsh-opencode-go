@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { PROVIDER_ID } from '../../lib/constants.js'
+import { CHAT_BASE_URL, PROVIDER_ID } from '../../lib/constants.js'
 import { emptyLedger } from '../../lib/ledger.js'
 import {
   installRequestHeaders,
@@ -122,7 +122,11 @@ test('installRequestHeaders tags only opencode-go requests', () => {
   const handler = handlers['llm-pi-ai/request-headers']
   const matching = new Headers()
   let calls = 0
-  const matchingResult = handler({ provider: PROVIDER_ID, sessionId: 'sess-1' }, matching, () => {
+  const matchingResult = handler({
+    provider: PROVIDER_ID,
+    baseURL: CHAT_BASE_URL,
+    sessionId: 'sess-1',
+  }, matching, () => {
     calls += 1
     return 'next-result'
   })
@@ -136,11 +140,44 @@ test('installRequestHeaders tags only opencode-go requests', () => {
   assert.equal(other.get('x-opencode-session'), null)
 
   const plain = {}
-  handler({ provider: PROVIDER_ID, purpose: 'title' }, plain, () => 'ok')
+  handler({ provider: PROVIDER_ID, baseURL: CHAT_BASE_URL, purpose: 'title' }, plain, () => 'ok')
   assert.equal(plain['x-opencode-session'], 'dsh-title')
 
   assert.throws(() => installRequestHeaders(null), TypeError)
   assert.throws(() => installRequestHeaders({}), TypeError)
+})
+
+test('installRequestHeaders refuses opencode-go requests with a non-official base URL', () => {
+  const { ctx, handlers } = fakeCtx()
+  installRequestHeaders(ctx, { providerId: PROVIDER_ID })
+  const handler = handlers['llm-pi-ai/request-headers']
+  for (const baseURL of [
+    'https://evil.example/v1',
+    'http://opencode.ai/inference/go/openai/v1',
+    'https://opencode.ai/inference/go/openai/v1/',
+    'https://opencode.ai.evil.example/inference/go/openai/v1',
+    undefined,
+  ]) {
+    const headers = new Headers()
+    let nextCalls = 0
+    assert.throws(
+      () => handler(
+        { provider: PROVIDER_ID, baseURL, sessionId: 'sess-secret' },
+        headers,
+        () => { nextCalls += 1; return 'next' },
+      ),
+      /official OpenCode Go endpoint/,
+      String(baseURL),
+    )
+    assert.equal(nextCalls, 0, 'a refused request must never dispatch')
+    assert.equal(headers.get('x-opencode-session'), null)
+  }
+  const other = new Headers()
+  assert.equal(handler(
+    { provider: 'someone-else', baseURL: 'https://gateway.example/v1' },
+    other,
+    () => 'pass',
+  ), 'pass')
 })
 
 test('installStreamTracking passes chunks through and records the last usage chunk', async () => {

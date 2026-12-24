@@ -411,7 +411,7 @@ test('settings groups the form, explains detection and shows the official model 
   assert.ok(text.includes('key.expires'))
   assert.ok(text.includes('key.expiringSoon'))
   assert.ok(text.includes('diag.plan'))
-  assert.ok(text.includes('diag.planVerified'))
+  assert.ok(text.includes('diag.usageVerified'))
   assert.ok(text.includes('settings.groupUsage'))
   assert.ok(text.includes('settings.usageHint'))
   assert.ok(text.includes('settings.fallbackInterval'))
@@ -564,12 +564,17 @@ test('keyHealth maps normal, read-only, expired, failed and unknown keys', async
     health(statusPayload({ account: healthyAccount, failure: { code: 'network-error' } }), now).reasonKey,
     'key.reasonUsageFailed',
   )
+  const transient = health(statusPayload({ account: healthyAccount, failure: { code: 'network-error' } }), now)
+  assert.equal(transient.tone, 'unknown', 'a transient upstream failure is not proof of a bad key')
   assert.equal(
-    health(statusPayload({
-      account: { ...healthyAccount, failure: { code: 'timeout' }, modelAccess: null },
-    }), now).reasonKey,
-    'key.reasonAccountFailed',
+    health(statusPayload({ account: healthyAccount, failure: { code: 'key-invalid' } }), now).tone,
+    'error',
   )
+  const accountTransient = health(statusPayload({
+    account: { ...healthyAccount, failure: { code: 'timeout' }, modelAccess: null },
+  }), now)
+  assert.equal(accountTransient.reasonKey, 'key.reasonAccountFailed')
+  assert.equal(accountTransient.tone, 'unknown')
   assert.equal(
     health(statusPayload({
       account: { ...healthyAccount, modelAccess: null, scopes: ['models:read'] },
@@ -622,6 +627,71 @@ test('the compact card and key section show the red read-only status', async () 
   assert.ok(settings.text.includes('key.reasonReadOnly'))
   assert.ok(settings.elements.some(el => String(el.props.className || '').includes('dsh-og-key-status--error')))
   assert.ok(settings.text.includes('diag.modelAccessNone'))
+})
+
+test('credential sources label .env layers and disable removal for external keys', async () => {
+  const { plugin } = await loadClient()
+  const sourceInfo = plugin.__test.credentialSourceInfo
+  assert.equal(sourceInfo('file').labelKey, 'key.sourceFile')
+  assert.equal(sourceInfo('file').external, false)
+  assert.equal(sourceInfo('env').labelKey, 'key.sourceEnv')
+  assert.equal(sourceInfo('env').external, true)
+  assert.equal(sourceInfo('project-env').labelKey, 'key.sourceProjectEnv')
+  assert.equal(sourceInfo('project-env').external, true)
+  assert.equal(sourceInfo('user-env').labelKey, 'key.sourceUserEnv')
+  assert.equal(sourceInfo('user-env').external, true)
+  assert.equal(sourceInfo('other').labelKey, 'key.sourceUnknown')
+  assert.equal(sourceInfo('other').external, false)
+
+  const { SettingsSection } = plugin.__test.components
+  const status = statusPayload({
+    credential: { configured: true, source: 'project-env', masked: null, available: true },
+    provider: { configured: true, modelCount: 2, endpointOfficial: true },
+  })
+  const settings = render(SettingsSection({
+    t: key => key,
+    state: { detail: { models: [] }, actionBusy: null, capability: {} },
+    status,
+  }))
+  assert.ok(settings.text.includes('key.sourceProjectEnv'))
+  assert.ok(settings.text.includes('key.envManaged'))
+  const remove = settings.elements.find(el => (
+    el.type === 'button'
+    && el.props.disabled === true
+    && render(el).text.includes('key.remove')
+  ))
+  assert.ok(remove, 'external .env keys cannot be removed by the plugin')
+  assert.ok(settings.text.includes('key.revokeHint'))
+  assert.ok(settings.text.includes('key.removeProviderHint'))
+})
+
+test('setup warns about a drifted endpoint before a key is pasted', async () => {
+  const { plugin } = await loadClient()
+  const { SetupPanel } = plugin.__test.components
+  const view = render(SetupPanel({
+    t: key => key,
+    provider: { configured: true, endpointOfficial: false },
+  }))
+  assert.ok(view.text.includes('setup.endpointUnsafe'))
+  assert.ok(view.text.includes('setup.security'))
+})
+
+test('the compact card shows stale age and a refresh-issue chip on transient failure', async () => {
+  const { plugin } = await loadClient()
+  const { WideCard } = plugin.__test.components
+  const now = Date.parse('2026-12-13T10:00:00.000Z')
+  const status = statusPayload({
+    usageFetchedAt: now - 5 * 60 * 1000,
+    failure: { code: 'network-error' },
+  })
+  const card = render(WideCard({
+    t: key => key,
+    state: { status, statusError: null, statusReceivedAt: now, open: false, actionBusy: null },
+    now,
+  }))
+  assert.ok(card.text.includes('card.updateFailedAge'))
+  assert.ok(card.text.includes('card.refreshProblem'))
+  assert.equal(card.text.includes('card.keyError'), false)
 })
 
 test('alert acknowledgement and dismissal tolerate the offline test host', async () => {

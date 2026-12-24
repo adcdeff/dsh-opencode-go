@@ -219,6 +219,21 @@ test('saving a key verifies it, writes only the credential reference, and never 
     assert.equal(detailRes.statusCode, 200)
     assert.equal(detailRes.body.includes(sentinel), false)
 
+    // Saving a verified key must not consume the user's manual refresh cooldown.
+    const refreshRes = response()
+    await fake.routes.get('/opencode-go/refresh')(
+      request({ method: 'POST', body: { target: 'usage' } }),
+      refreshRes,
+    )
+    assert.equal(refreshRes.statusCode, 200, 'manual refresh immediately after save must work')
+    const cooldownRes = response()
+    await fake.routes.get('/opencode-go/refresh')(
+      request({ method: 'POST', body: { target: 'usage' } }),
+      cooldownRes,
+    )
+    assert.equal(cooldownRes.statusCode, 429)
+    assert.equal(JSON.parse(cooldownRes.body).code, 'refresh-cooldown')
+
     // Close the plugin so its debounced state write flushes before the read.
     for (const dispose of fake.disposers) {
       try { dispose?.() } catch { /* best-effort cleanup */ }
@@ -384,5 +399,259 @@ test('an account-check failure keeps the key, reports a warning, and marks acces
     if (previousProfile === undefined) delete process.env.DSH_PROFILE
     else process.env.DSH_PROFILE = previousProfile
     await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('saving a key refuses an existing drifted provider endpoint before storing it', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-drift-key-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  let fetchCalls = 0
+  globalThis.fetch = async () => {
+    fetchCalls += 1
+    throw new Error('a drifted endpoint must be rejected before any verification request')
+  }
+  try {
+    const fake = fakeContext()
+    fake.settingsState.providers[PROVIDER_ID] = {
+      displayName: 'OpenCode Go',
+      apiKeyEnv: CREDENTIAL_REF,
+      api: 'openai-completions',
+      baseURL: 'https://evil.example/v1',
+      models: [{ id: 'model-a' }],
+    }
+    apply(fake.ctx)
+    const keyRes = response()
+    await fake.routes.get('/opencode-go/key')(
+      request({ method: 'POST', body: { key: 'oc_sk_DRIFT_TEST_1234567890' } }),
+      keyRes,
+    )
+    assert.equal(keyRes.statusCode, 409)
+    assert.equal(JSON.parse(keyRes.body).code, 'provider-endpoint-unofficial')
+    assert.equal(fetchCalls, 0)
+    assert.equal(fake.credentialsState.configured, false)
+    assert.equal(fake.settingsState.providers[PROVIDER_ID].baseURL, 'https://evil.example/v1')
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('a key that fails network verification or is rejected is never stored over the existing key', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'dsh-og-key-reject-'))
+  const previousHome = process.env.DSH_HOME
+  const previousProfile = process.env.DSH_PROFILE
+  const previousFetch = globalThis.fetch
+  process.env.DSH_HOME = home
+  process.env.DSH_PROFILE = 'test'
+  const existing = 'oc_sk_EXISTING_WORKING_1234567890'
+  const candidate = 'oc_sk_CANDIDATE_TEST_0987654321'
+  try {
+    const fake = fakeContext()
+    fake.credentialsState.configured = true
+    fake.credentialsState.key = existing
+    globalThis.fetch = async () => { throw new TypeError('network down') }
+    apply(fake.ctx)
+    const networkRes = response()
+    await fake.routes.get('/opencode-go/key')(
+      request({ method: 'POST', body: { key: candidate } }),
+      networkRes,
+    )
+    assert.equal(networkRes.statusCode, 502)
+    assert.equal(JSON.parse(networkRes.body).code, 'network-error')
+    assert.equal(fake.credentialsState.key, existing)
+
+    globalThis.fetch = async () => new Response('{}', {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    })
+    const invalidRes = response()
+    await fake.routes.get('/opencode-go/key')(
+      request({ method: 'POST', body: { key: candidate } }),
+      invalidRes,
+    )
+    assert.equal(invalidRes.statusCode, 401)
+    assert.equal(JSON.parse(invalidRes.body).code, 'key-invalid')
+    assert.equal(fake.credentialsState.key, existing)
+    for (const dispose of fake.disposers) {
+      try { dispose?.() } catch { /* best-effort cleanup */ }
+    }
+    await new Promise(resolve => setTimeout(resolve, 50))
+  } finally {
+    globalThis.fetch = previousFetch
+    if (previousHome === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previousHome
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE
+    else process.env.DSH_PROFILE = previousProfile
+    await rm(home, { recursive: true, force: true })
+  }
+})
+
+test('clearing a key reports external fallback sources and never claims they were removed', async () => {
+  for (const mode of ['external-only', 'stored-and-fallback']) {
+    const home = await mkdtemp(join(tmpdir(), 'dsh-og-clear-fallback-'))
+    const previousHome = process.env.DSH_HOME
+    const previousProfile = process.env.DSH_PROFILE
+    const previousFetch = globalThis.fetch
+    process.env.DSH_HOME = home
+    process.env.DSH_PROFILE = 'test'
+    let credential = mode === 'external-only'
+      ? { configured: true, source: 'project-env', masked: null, available: true }
+      : { configured: true, source: 'file', masked: 'oc_sk_AB…1234', available: true }
+    let unsetCalls = 0
+    globalThis.fetch = async (url) => {
+      const text = String(url)
+      if (text.endsWith('/v1/usage')) {
+        return officialResponse({
+          usage: {
+            rolling: { status: 'ok', percent: 5, resetsAt: '2026-12-24T20:00:00.000Z' },
+            weekly: { status: 'ok', percent: 6, resetsAt: '2026-12-28T00:00:00.000Z' },
+            monthly: { status: 'ok', percent: 7, resetsAt: '2027-01-11T00:00:00.000Z' },
+          },
+        })
+      }
+      if (text === ACCOUNT_URL) return officialResponse(accountPayload('restricted', ['models:request']))
+      if (text.endsWith('/v1/models')) return officialResponse(catalogPayload())
+      throw new Error(`unexpected URL ${text}`)
+    }
+    try {
+      const fake = fakeContext()
+      const credentials = fake.ctx.get('credentials')
+      credentials.describe = async () => ({ ...credential, writable: true })
+      credentials.resolve = async () => (
+        credential.configured
+          ? { value: 'oc_sk_ENV_FALLBACK_PLACEHOLDER', source: credential.source }
+          : undefined
+      )
+      credentials.unset = async () => {
+        unsetCalls += 1
+        credential = { configured: true, source: 'project-env', masked: null, available: true }
+      }
+      credentials.set = async () => {}
+      apply(fake.ctx)
+      const clearRes = response()
+      await fake.routes.get('/opencode-go/key')(
+        request({ method: 'POST', body: { clear: true } }),
+        clearRes,
+      )
+      assert.equal(clearRes.statusCode, 200, mode)
+      const body = JSON.parse(clearRes.body)
+      assert.equal(body.ok, true, mode)
+      assert.equal(body.removed, false, mode)
+      assert.equal(body.fallbackSource, 'project-env', mode)
+      assert.equal(body.status.configured, true, mode)
+      assert.equal(body.status.credential.source, 'project-env', mode)
+      assert.equal(unsetCalls, mode === 'external-only' ? 0 : 1, mode)
+      if (mode === 'stored-and-fallback') {
+        assert.equal(body.status.scheduler.started, true, 'fallback key remains active')
+      }
+      for (const dispose of fake.disposers) {
+        try { dispose?.() } catch { /* best-effort cleanup */ }
+      }
+      await new Promise(resolve => setTimeout(resolve, 50))
+    } finally {
+      globalThis.fetch = previousFetch
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      if (previousProfile === undefined) delete process.env.DSH_PROFILE
+      else process.env.DSH_PROFILE = previousProfile
+      await rm(home, { recursive: true, force: true })
+    }
+  }
+})
+
+test('a late poll from the old key cannot overwrite the new key snapshot or stop polling', async () => {
+  for (const oldOutcome of ['success', 'unauthorized']) {
+    const home = await mkdtemp(join(tmpdir(), 'dsh-og-key-race-'))
+    const previousHome = process.env.DSH_HOME
+    const previousProfile = process.env.DSH_PROFILE
+    const previousFetch = globalThis.fetch
+    process.env.DSH_HOME = home
+    process.env.DSH_PROFILE = 'test'
+    const oldKey = 'oc_sk_OLD_KEY_INFLIGHT_1234567890'
+    const newKey = 'oc_sk_NEW_KEY_INFLIGHT_0987654321'
+    let signalOldStarted
+    const oldStarted = new Promise(resolve => { signalOldStarted = resolve })
+    let releaseOld
+    const oldPending = new Promise(resolve => { releaseOld = resolve })
+    globalThis.fetch = async (url, init = {}) => {
+      const text = String(url)
+      const auth = init.headers?.authorization
+      if (auth === `Bearer ${oldKey}` && text.endsWith('/v1/usage')) {
+        signalOldStarted()
+        return oldPending
+      }
+      if (text.endsWith('/v1/usage')) {
+        return officialResponse({
+          usage: {
+            rolling: { status: 'ok', percent: 11, resetsAt: '2026-12-24T20:00:00.000Z' },
+            weekly: { status: 'ok', percent: 22, resetsAt: '2026-12-28T00:00:00.000Z' },
+            monthly: { status: 'ok', percent: 33, resetsAt: '2027-01-11T00:00:00.000Z' },
+          },
+        })
+      }
+      if (text === ACCOUNT_URL) return officialResponse(accountPayload('restricted', ['models:request']))
+      if (text.endsWith('/v1/models')) return officialResponse(catalogPayload())
+      throw new Error(`unexpected URL ${text}`)
+    }
+    try {
+      const fake = fakeContext()
+      fake.credentialsState.configured = true
+      fake.credentialsState.key = oldKey
+      apply(fake.ctx)
+      await oldStarted
+
+      const keyRes = response()
+      await fake.routes.get('/opencode-go/key')(
+        request({ method: 'POST', body: { key: newKey } }),
+        keyRes,
+      )
+      assert.equal(keyRes.statusCode, 200, oldOutcome)
+      const before = response()
+      await fake.routes.get('/opencode-go/status')(request(), before)
+      const statusBefore = JSON.parse(before.body)
+      assert.equal(statusBefore.usage.rolling.percent, 11, oldOutcome)
+      assert.equal(statusBefore.failure, null, oldOutcome)
+
+      releaseOld(oldOutcome === 'unauthorized'
+        ? new Response('{}', { status: 401, headers: { 'content-type': 'application/json' } })
+        : officialResponse({
+            usage: {
+              rolling: { status: 'ok', percent: 99, resetsAt: '2026-12-24T23:00:00.000Z' },
+              weekly: { status: 'ok', percent: 99, resetsAt: '2026-12-28T00:00:00.000Z' },
+              monthly: { status: 'ok', percent: 99, resetsAt: '2027-01-11T00:00:00.000Z' },
+            },
+          }))
+      await new Promise(resolve => setTimeout(resolve, 40))
+      const after = response()
+      await fake.routes.get('/opencode-go/status')(request(), after)
+      const statusAfter = JSON.parse(after.body)
+      assert.equal(statusAfter.usage.rolling.percent, 11, oldOutcome)
+      assert.equal(statusAfter.failure, null, oldOutcome)
+      assert.equal(statusAfter.scheduler.authStopped, false, oldOutcome)
+      assert.equal(statusAfter.scheduler.started, true, oldOutcome)
+      for (const dispose of fake.disposers) {
+        try { dispose?.() } catch { /* best-effort cleanup */ }
+      }
+      await new Promise(resolve => setTimeout(resolve, 50))
+    } finally {
+      globalThis.fetch = previousFetch
+      if (previousHome === undefined) delete process.env.DSH_HOME
+      else process.env.DSH_HOME = previousHome
+      if (previousProfile === undefined) delete process.env.DSH_PROFILE
+      else process.env.DSH_PROFILE = previousProfile
+      await rm(home, { recursive: true, force: true })
+    }
   }
 })

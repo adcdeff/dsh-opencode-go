@@ -2,6 +2,28 @@
 
 All notable changes to `dsh-opencode-go` are documented in this file. The format follows Keep a Changelog, and the project uses Semantic Versioning.
 
+## [0.3.5] - 2026-12-24
+
+Security, credential-lifecycle, and quota-synchronization hardening after a full user/QA/security audit.
+
+### Fixed
+
+- **No credential leak to edited provider endpoints.** Save-key now refuses when the existing `opencode-go` provider row uses a non-official `baseURL`, provider writes refuse drifted rows, and the `llm-pi-ai/request-headers` hook blocks `opencode-go` inference before dispatch unless the resolved endpoint is exactly `https://opencode.ai/inference/go/openai/v1`. Setup and detail views show the drift warning prominently.
+- **Key replacement race.** Saving or externally changing a key now stops the scheduler, aborts in-flight requests, bumps a credential epoch, resets failure/backoff/cooldown state, and clears stale account/usage snapshots. A late poll from the previous key can no longer overwrite the new key's usage or mark it invalid. A verified save no longer spends an extra usage request or consumes the manual-refresh cooldown.
+- **Unverified keys never replace working keys.** Network/timeout verification failures and invalid keys are surfaced as errors without storing the candidate. A failed `/me` refresh clears old scopes, expiry, and workspace instead of showing them as current.
+- **Credential sources and removal semantics.** `project-env` and `user-env` sources are labelled correctly and treated as external. All environment/`.env` keys disable the remove action; if removing a stored key reveals a fallback, the Host reports `removed: false` with its source and restarts on that fallback instead of claiming the key was removed. The UI explains that removing a key does not remove the provider or revoke the upstream key, and links to the console.
+- **Startup readiness race.** Routes await state load/initialization, and early `persist()` calls wait for state load and ledger reconciliation before writing. Immediate requests can no longer see empty catalogs, clear saved selections, or lose fresh key metadata.
+- **Cooldown and failure freshness.** Local manual refresh cooldown uses `refresh-cooldown` with its own localized message; `dialog-open` honors upstream 429/backoff instead of bypassing it; usage/export/catalog cooldowns are tracked independently. `usageFetchedAt` is stamped at response completion, the compact card keeps the last-success age when refresh fails, and transient network/429/5xx failures are no longer presented as a bad key.
+- **Plan and status accuracy.** Diagnostics label the plan as a local setting and only call the usage endpoint verified; compact/detail failure copy no longer claims the Host is unreachable when the Host reports an upstream network failure.
+
+### Tests
+
+- 199 tests pass, including new regressions for drifted endpoints, old-key in-flight success/401 responses, unverified/invalid key overwrite refusal, `.env`/fallback removal reporting, startup readiness, response-completion timestamps, dialog-open rate-limit respect, and local cooldown codes.
+
+### Compatibility
+
+- Verified against installed DSH `0.3.0-rc.4`; `engines.dsh` is now `^0.3.0-rc.4` so older builds without the resolved `baseURL` request-header context are refused. Restart DSH fully to load the updated Host code.
+
 ## [0.3.4] - 2026-12-14
 
 Adopt OpenCode's event-driven usage refresh rule and remove the 30-second active/idle polling.

@@ -116,6 +116,7 @@ window.__ModuleLoader__.load({
       'model-access-missing',
       'subscription-required',
       'rate-limited',
+      'refresh-cooldown',
       'network-error',
       'timeout',
       'upstream-error',
@@ -123,6 +124,7 @@ window.__ModuleLoader__.load({
       'provider-missing',
       'provider-unwritable',
       'provider-conflict',
+      'provider-endpoint-unofficial',
       'settings-conflict',
       'settings-unavailable',
       'credentials-unavailable',
@@ -184,6 +186,7 @@ window.__ModuleLoader__.load({
       'card.title': 'OpenCode Go',
       'card.updated': 'Updated {age}',
       'card.updateFailed': 'Update failed',
+      'card.updateFailedAge': 'Update failed · updated {age}',
       'card.checking': 'Checking…',
       'card.connect': 'Connect OpenCode Go',
       'card.setupAction': 'Set up',
@@ -221,7 +224,7 @@ window.__ModuleLoader__.load({
       'detail.loading': 'Loading OpenCode Go details…',
       'detail.loadError': 'Could not load details.',
       'detail.retry': 'Retry',
-      'detail.failure': 'OpenCode reported an error: {reason}.',
+      'detail.failure': 'OpenCode reported an error: {reason}',
       'detail.retryAfter': 'Retry in about {seconds}s.',
       'detail.version': 'v{version}',
       'detail.metersHeading': 'Usage meters',
@@ -248,7 +251,8 @@ window.__ModuleLoader__.load({
       'setup.hideKey': 'Hide',
       'setup.save': 'Save key',
       'setup.saving': 'Saving…',
-      'setup.security': 'Stored in the DSH credential store. The key is never sent to this page or to a third party.',
+      'setup.security': 'Stored in the DSH credential store. This page only receives a masked preview; the full key is sent only to official opencode.ai endpoints.',
+      'setup.endpointUnsafe': 'The existing OpenCode Go provider uses a non-official endpoint. Restore the official URL or remove that provider before saving a key.',
       'setup.console': 'Create or manage keys at',
       'setup.consoleHint': 'Open this URL in the OpenCode console; nothing is fetched automatically.',
       'setup.keyTooShort': 'That key looks too short. Paste the full key from the OpenCode console.',
@@ -259,13 +263,17 @@ window.__ModuleLoader__.load({
       'key.source': 'Source',
       'key.sourceFile': 'DSH credential store',
       'key.sourceEnv': 'Environment variable',
+      'key.sourceProjectEnv': 'Project .env file',
+      'key.sourceUserEnv': 'DSH home .env file',
       'key.sourceUnknown': 'Unknown',
       'key.replace': 'Replace key',
       'key.remove': 'Remove key',
-      'key.removeConfirm': 'Remove the stored key? Usage updates stop until you add a new key.',
+      'key.removeConfirm': 'Remove the stored key? Usage updates stop and model calls fail until you add a new key. The model provider entry is not removed.',
+      'key.removeProviderHint': 'Removing a key does not remove the model provider. Remove it under Provider diagnostics if you no longer want it in the model picker.',
+      'key.revokeHint': 'Removing the key only clears this local copy. Revoke or rotate it in the OpenCode console if it may have been exposed.',
       'key.notConfigured': 'No key stored',
       'key.configuredNoPreview': 'Configured (no preview available)',
-      'key.envManaged': 'This key comes from the environment. Change or remove that environment variable to replace it.',
+      'key.envManaged': 'This key comes from an environment variable or .env file. Saving a new key stores an override; to disconnect, remove that environment entry.',
       'key.expires': 'Key expires',
       'key.noExpiry': 'No expiry reported',
       'key.expired': 'Expired',
@@ -289,12 +297,14 @@ window.__ModuleLoader__.load({
       'key.openConsole': 'Open console',
       'card.usageOnly': 'Usage only',
       'card.keyError': 'Key problem',
+      'card.refreshProblem': 'Update issue',
       'card.accessUnknown': 'Access unknown',
       'notice.keySaved': 'Key saved.',
       'notice.keySavedWarnings': 'Key saved, but some setup steps reported warnings. Review diagnostics.',
       'notice.keySavedNoModelAccess': 'Key saved for usage tracking, but it cannot call models. Create a key with Models › Request.',
       'notice.modelAccessMissing': 'Selection saved, but the model provider was not updated: the key cannot call models.',
       'notice.keyRemoved': 'Key removed.',
+      'notice.keyRemovedFallback': 'Stored key removed, but an environment or .env key is still active. Remove that entry to disconnect completely.',
       'notice.settingsSaved': 'Settings saved.',
       'notice.usageRefreshed': 'Usage refreshed.',
       'notice.catalogRefreshed': 'Model catalog refreshed.',
@@ -414,10 +424,10 @@ window.__ModuleLoader__.load({
       'diag.providerMissing': 'The llm-pi-ai provider entry is missing. Use Ensure provider to recreate it.',
       'diag.endpoint': 'Provider endpoint',
       'diag.endpointOfficial': 'Official',
-      'diag.endpointEdited': 'Edited away from the official endpoint. The API key would be sent to that address; restore the official URL.',
-      'diag.plan': 'Official plan',
-      'diag.planVerified': 'verified by OpenCode',
-      'diag.planUnverified': 'not verified yet',
+      'diag.endpointEdited': 'The provider endpoint is not official. Model requests are blocked to protect the key; restore the official URL or remove that provider.',
+      'diag.plan': 'Plan (local setting)',
+      'diag.usageVerified': 'usage verified',
+      'diag.usageUnverified': 'usage not verified yet',
       'diag.modelCount': 'Official catalog models',
       'diag.modelAccess': 'Model access',
       'diag.modelAccessOk': 'Available',
@@ -438,13 +448,15 @@ window.__ModuleLoader__.load({
       'errors.model-access-missing': 'This OpenCode key cannot call models. Create a key with Models › Request.',
       'errors.subscription-required': 'This account has no active OpenCode Go subscription.',
       'errors.rate-limited': 'OpenCode is rate limiting requests. Try again shortly.',
-      'errors.network-error': 'Could not reach the Host.',
+      'errors.refresh-cooldown': 'Refreshing too quickly. Wait a few seconds and try again.',
+      'errors.network-error': 'Could not reach OpenCode or the Host.',
       'errors.timeout': 'The request timed out.',
       'errors.upstream-error': 'OpenCode returned an error.',
       'errors.invalid-response': 'OpenCode returned an unexpected response.',
       'errors.provider-missing': 'The model provider is not configured.',
       'errors.provider-unwritable': 'The provider settings could not be written.',
       'errors.provider-conflict': 'The provider conflicts with an existing entry.',
+      'errors.provider-endpoint-unofficial': 'The existing OpenCode Go provider endpoint is not official. Restore the official URL or remove that provider first.',
       'errors.settings-conflict': 'Settings changed elsewhere; reload and try again.',
       'errors.settings-unavailable': 'Settings are unavailable in this Host.',
       'errors.credentials-unavailable': 'The credential store is unavailable.',
@@ -489,6 +501,7 @@ window.__ModuleLoader__.load({
       'card.title': 'OpenCode Go',
       'card.updated': '{age}更新',
       'card.updateFailed': '更新失败',
+      'card.updateFailedAge': '更新失败 · {age}更新',
       'card.checking': '正在检查…',
       'card.connect': '连接 OpenCode Go',
       'card.setupAction': '设置',
@@ -526,7 +539,7 @@ window.__ModuleLoader__.load({
       'detail.loading': '正在加载 OpenCode Go 详情…',
       'detail.loadError': '无法加载详情。',
       'detail.retry': '重试',
-      'detail.failure': 'OpenCode 返回错误：{reason}。',
+      'detail.failure': 'OpenCode 返回错误：{reason}',
       'detail.retryAfter': '约 {seconds} 秒后重试。',
       'detail.version': 'v{version}',
       'detail.metersHeading': '用量额度',
@@ -552,7 +565,8 @@ window.__ModuleLoader__.load({
       'setup.hideKey': '隐藏',
       'setup.save': '保存密钥',
       'setup.saving': '正在保存…',
-      'setup.security': '密钥保存在 DSH 凭据存储中，不会发送到本页面或任何第三方。',
+      'setup.security': '密钥保存在 DSH 凭据库中；本页面只接收脱敏预览，完整密钥只会发送到 OpenCode 官方 opencode.ai 端点。',
+      'setup.endpointUnsafe': '现有 OpenCode Go 提供方使用了非官方端点。请先恢复官方地址或移除该提供方，再保存密钥。',
       'setup.console': '密钥创建与管理：',
       'setup.consoleHint': '请在 OpenCode 控制台打开该地址，页面不会自动请求。',
       'setup.keyTooShort': '密钥过短，请粘贴控制台中的完整密钥。',
@@ -563,13 +577,17 @@ window.__ModuleLoader__.load({
       'key.source': '来源',
       'key.sourceFile': 'DSH 凭据库',
       'key.sourceEnv': '环境变量',
+      'key.sourceProjectEnv': '项目 .env 文件',
+      'key.sourceUserEnv': 'DSH 主目录 .env 文件',
       'key.sourceUnknown': '未知',
       'key.replace': '更换密钥',
       'key.remove': '移除密钥',
-      'key.removeConfirm': '移除已保存的密钥？在添加新密钥前，用量更新将停止。',
+      'key.removeConfirm': '移除已保存的密钥？添加新密钥前，用量更新将停止且模型调用会失败。模型提供方条目不会被移除。',
+      'key.removeProviderHint': '移除密钥不会移除模型提供方；如不再需要该模型入口，请在「提供方诊断」中移除提供方。',
+      'key.revokeHint': '移除密钥只会清除本机这份副本；若密钥可能已泄露，请到 OpenCode 控制台撤销或轮换。',
       'key.notConfigured': '尚未保存密钥',
       'key.configuredNoPreview': '已配置（没有可用的预览）',
-      'key.envManaged': '该密钥来自环境变量。要更换或移除，请修改对应的环境变量。',
+      'key.envManaged': '该密钥来自环境变量或 .env 文件。保存新密钥会写入更高优先级的覆盖；要完全断开，请移除对应环境中的密钥。',
       'key.expires': '密钥有效期',
       'key.noExpiry': '未提供到期时间',
       'key.expired': '已过期',
@@ -593,12 +611,14 @@ window.__ModuleLoader__.load({
       'key.openConsole': '打开控制台',
       'card.usageOnly': '仅用量',
       'card.keyError': '密钥异常',
+      'card.refreshProblem': '刷新异常',
       'card.accessUnknown': '权限未知',
       'notice.keySaved': '密钥已保存。',
       'notice.keySavedWarnings': '密钥已保存，但部分配置步骤有警告，请查看诊断信息。',
       'notice.keySavedNoModelAccess': '密钥已保存用于用量统计，但它不能调用模型。请创建具备 Models › Request 的密钥。',
       'notice.modelAccessMissing': '选择已保存，但未更新模型提供方：密钥不能调用模型。',
       'notice.keyRemoved': '密钥已移除。',
+      'notice.keyRemovedFallback': '已移除凭据库中的密钥，但环境变量或 .env 中的密钥仍在生效；请移除对应环境项以完全断开。',
       'notice.settingsSaved': '设置已保存。',
       'notice.usageRefreshed': '用量已刷新。',
       'notice.catalogRefreshed': '模型目录已刷新。',
@@ -718,10 +738,10 @@ window.__ModuleLoader__.load({
       'diag.providerMissing': '缺少 llm-pi-ai 提供方条目，请使用「确保提供方」重新创建。',
       'diag.endpoint': '提供方端点',
       'diag.endpointOfficial': '官方端点',
-      'diag.endpointEdited': '已改为非官方端点，密钥将被发送到该地址，请恢复官方地址。',
-      'diag.plan': '官方套餐',
-      'diag.planVerified': '已被 OpenCode 验证',
-      'diag.planUnverified': '尚未验证',
+      'diag.endpointEdited': '提供方端点不是官方地址。为保护密钥已阻止模型请求；请恢复官方地址或移除该提供方。',
+      'diag.plan': '套餐（本地设置）',
+      'diag.usageVerified': '用量接口已验证',
+      'diag.usageUnverified': '用量接口尚未验证',
       'diag.modelCount': '官方目录模型数',
       'diag.modelAccess': '模型调用权限',
       'diag.modelAccessOk': '可用',
@@ -742,13 +762,15 @@ window.__ModuleLoader__.load({
       'errors.model-access-missing': '此 OpenCode 密钥不能调用模型。请创建具备 Models › Request 的密钥。',
       'errors.subscription-required': '该账号没有有效的 OpenCode Go 订阅。',
       'errors.rate-limited': 'OpenCode 正在限流，请稍后再试。',
-      'errors.network-error': '无法连接到 Host。',
+      'errors.refresh-cooldown': '刷新过于频繁，请稍等几秒再试。',
+      'errors.network-error': '无法连接到 OpenCode 或 Host。',
       'errors.timeout': '请求超时。',
       'errors.upstream-error': 'OpenCode 返回了错误。',
       'errors.invalid-response': 'OpenCode 返回了无法识别的响应。',
       'errors.provider-missing': '模型提供方尚未配置。',
       'errors.provider-unwritable': '无法写入提供方设置。',
       'errors.provider-conflict': '提供方与现有条目冲突。',
+      'errors.provider-endpoint-unofficial': '现有 OpenCode Go 提供方端点不是官方地址。请先恢复官方地址或移除该提供方。',
       'errors.settings-conflict': '设置已在别处修改，请重新加载后再试。',
       'errors.settings-unavailable': '此 Host 无法使用设置服务。',
       'errors.credentials-unavailable': '凭据存储不可用。',
@@ -1463,6 +1485,20 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * Map DSH credential-source ids to their localized label. Environment and
+     * .env layers cannot be removed by this plugin, so they are marked external.
+     * @param {unknown} source - credentials.describe().source.
+     * @returns {{ labelKey: string, external: boolean }} display info.
+     */
+    function credentialSourceInfo(source) {
+      if (source === 'file') return { labelKey: 'key.sourceFile', external: false }
+      if (source === 'env') return { labelKey: 'key.sourceEnv', external: true }
+      if (source === 'project-env') return { labelKey: 'key.sourceProjectEnv', external: true }
+      if (source === 'user-env') return { labelKey: 'key.sourceUserEnv', external: true }
+      return { labelKey: 'key.sourceUnknown', external: false }
+    }
+
+    /**
      * One-key health summary for the key section and the compact card.
      *
      * `ok` means the key is configured, not expired, usage has no reported
@@ -1488,17 +1524,25 @@ window.__ModuleLoader__.load({
         return { tone: 'error', reasonKey: 'key.reasonExpired' }
       }
       if (failure !== null) {
+        const code = typeof failure.code === 'string' ? failure.code : null
+        const definitive = code === 'key-invalid'
+          || code === 'key-forbidden'
+          || code === 'subscription-required'
         return {
-          tone: 'error',
+          tone: definitive ? 'error' : 'unknown',
           reasonKey: 'key.reasonUsageFailed',
-          reasonCode: typeof failure.code === 'string' ? failure.code : null,
+          reasonCode: code,
         }
       }
       if (accountFailure !== null) {
+        const code = typeof accountFailure.code === 'string' ? accountFailure.code : null
+        const definitive = code === 'key-invalid'
+          || code === 'key-forbidden'
+          || code === 'subscription-required'
         return {
-          tone: 'error',
+          tone: definitive ? 'error' : 'unknown',
           reasonKey: 'key.reasonAccountFailed',
-          reasonCode: typeof accountFailure.code === 'string' ? accountFailure.code : null,
+          reasonCode: code,
         }
       }
       if (account === null) return { tone: 'unknown', reasonKey: 'key.reasonChecking' }
@@ -2064,6 +2108,11 @@ window.__ModuleLoader__.load({
           dismissedNewModels.clear()
           void refreshStatus()
           void refreshDetail()
+        }
+        return result
+      }).then(result => {
+        if (result && result.ok === true && result.data && result.data.removed === false) {
+          setStoreState({ notice: { tone: 'warn', key: 'notice.keyRemovedFallback' } })
         }
         return result
       })
@@ -3112,8 +3161,11 @@ window.__ModuleLoader__.load({
       const fetchedAt = finiteNumber(status && status.usageFetchedAt)
       const receivedAt = finiteNumber(state.statusReceivedAt)
       const ageBase = fetchedAt !== null && fetchedAt > 0 ? fetchedAt : receivedAt
-      const updated = ageBase !== null && ageBase > 0
-        ? t('card.updated', { age: formatAgo(t, Math.max(0, props.now - ageBase)) })
+      const ageValue = ageBase !== null && ageBase > 0
+        ? formatAgo(t, Math.max(0, props.now - ageBase))
+        : null
+      const updated = ageValue !== null
+        ? t('card.updated', { age: ageValue })
         : null
       const configuredForAge = configured === true
       // Polling intentionally stops when idle, so age alone is not staleness.
@@ -3122,7 +3174,7 @@ window.__ModuleLoader__.load({
         && props.now - ageBase > 24 * 60 * 60 * 1000
       const stale = (failure !== null && status !== null) || staleByAge
       const footerText = failure !== null
-        ? t('card.updateFailed')
+        ? (ageValue !== null ? t('card.updateFailedAge', { age: ageValue }) : t('card.updateFailed'))
         : updated !== null
           ? updated
           : t('card.checking')
@@ -3256,7 +3308,9 @@ window.__ModuleLoader__.load({
                       ? h('span', {
                           className: 'dsh-og-card-chip dsh-og-card-chip--muted',
                           title: healthReason ?? undefined,
-                        }, t('card.accessUnknown'))
+                        }, health.reasonKey === 'key.reasonUsageFailed' || health.reasonKey === 'key.reasonAccountFailed'
+                          ? t('card.refreshProblem')
+                          : t('card.accessUnknown'))
                       : null)
                 : null,
               h(ChevronIcon, null)),
@@ -3479,10 +3533,17 @@ window.__ModuleLoader__.load({
      */
     function SetupPanel(props) {
       const t = props.t
+      const provider = safeObject(props.provider)
+      const endpointUnsafe = provider !== null
+        && provider.configured === true
+        && provider.endpointOfficial !== true
       return h('section', { className: 'dsh-og-section' },
         h('div', { className: 'dsh-og-setup' },
           h('h3', { className: 'dsh-og-setup-title' }, t('setup.title')),
           h('p', { className: 'dsh-og-setup-body' }, t('setup.body')),
+          endpointUnsafe
+            ? h('div', { className: 'dsh-og-banner dsh-og-banner--error', role: 'alert' }, t('setup.endpointUnsafe'))
+            : null,
           h(KeyForm, { t, autoFocus: true }),
           h('p', { className: 'dsh-og-hint' }, t('setup.security')),
           h('p', { className: 'dsh-og-hint' },
@@ -3623,6 +3684,10 @@ window.__ModuleLoader__.load({
       const close = useCallback(() => { closeDetail() }, [])
       const status = pickStatus(state)
       const configured = status === null ? null : status.configured === true
+      const providerInfo = status ? safeObject(status.provider) : null
+      const endpointUnsafe = providerInfo !== null
+        && providerInfo.configured === true
+        && providerInfo.endpointOfficial !== true
       const failure = resolveFailure(t, status, state.statusError)
       const updatedText = updatedAgoText(t, state, now)
       const detailPollMs = pollIntervalMs(status)
@@ -3740,12 +3805,15 @@ window.__ModuleLoader__.load({
         }
       } else if (configured === false) {
         bodyContent = h(Fragment, null,
-          h(SetupPanel, { t }),
+          h(SetupPanel, { t, provider: providerInfo }),
           state.detail !== null ? h(CatalogSection, { t, state, status }) : null,
           h(SettingsSection, { t, state, status }))
       } else {
         const detailErrorCode = errorCodeOf(state.detailError)
         bodyContent = h(Fragment, null,
+          endpointUnsafe
+            ? h('div', { className: 'dsh-og-banner dsh-og-banner--error', role: 'alert' }, t('diag.endpointEdited'))
+            : null,
           detailErrorCode !== null
             ? h('div', { className: 'dsh-og-banner dsh-og-banner--warn' },
               h('span', { className: 'dsh-og-grow' },
@@ -4876,11 +4944,9 @@ window.__ModuleLoader__.load({
         ? credential.masked
         : null
       const source = credential && typeof credential.source === 'string' ? credential.source : null
-      const sourceLabel = source === 'file'
-        ? t('key.sourceFile')
-        : source === 'env'
-          ? t('key.sourceEnv')
-          : t('key.sourceUnknown')
+      const sourceInfo = credentialSourceInfo(source)
+      const sourceLabel = t(sourceInfo.labelKey)
+      const externalSource = sourceInfo.external
 
       const expiresAt = account && typeof account.expiresAt === 'string' && Number.isFinite(Date.parse(account.expiresAt))
         ? account.expiresAt
@@ -4899,7 +4965,7 @@ window.__ModuleLoader__.load({
       const authFailed = failureCode === 'key-invalid'
         || failureCode === 'key-forbidden'
         || failureCode === 'subscription-required'
-      const planVerified = keyConfigured && status !== null
+      const usageVerified = keyConfigured && status !== null
         && finiteNumber(status.usageFetchedAt) !== null
         && !authFailed
       const health = keyHealth(status)
@@ -5080,11 +5146,24 @@ window.__ModuleLoader__.load({
             label: t('key.remove'),
             confirmText: t('key.removeConfirm'),
             tone: 'danger',
-            disabled: actionBusy === 'keyClear' || !keyConfigured || source === 'env',
+            disabled: actionBusy === 'keyClear' || !keyConfigured || externalSource,
             onConfirm: () => { void clearKey() },
           })),
-        source === 'env'
+        externalSource
           ? h('p', { className: 'dsh-og-hint' }, t('key.envManaged'))
+          : null,
+        keyConfigured
+          ? h('p', { className: 'dsh-og-hint' },
+            t('key.revokeHint') + ' ',
+            h('a', {
+              className: 'dsh-og-link',
+              href: CONSOLE_URL,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+            }, t('key.openConsole')))
+          : null,
+        keyConfigured && provider && provider.configured === true
+          ? h('p', { className: 'dsh-og-hint' }, t('key.removeProviderHint'))
           : null,
         replacingKey
           ? h('div', { className: 'dsh-og-setup' },
@@ -5101,7 +5180,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'dsh-og-kv' },
           h('span', { className: 'dsh-og-kv-label' }, t('diag.plan')),
           h('span', { className: 'dsh-og-kv-value' },
-            planLabel(t, planOf(status)) + ' · ' + (planVerified ? t('diag.planVerified') : t('diag.planUnverified'))),
+            planLabel(t, planOf(status)) + ' · ' + (usageVerified ? t('diag.usageVerified') : t('diag.usageUnverified'))),
           h('span', { className: 'dsh-og-kv-label' }, t('diag.modelCount')),
           h('span', { className: 'dsh-og-kv-value' }, catalogCount === null ? '—' : formatCount(catalogCount)),
           h('span', { className: 'dsh-og-kv-label' }, t('diag.provider')),
@@ -5185,6 +5264,7 @@ window.__ModuleLoader__.load({
         selectionScopeIds,
         pollIntervalMs,
         accountModelAccess,
+        credentialSourceInfo,
         keyHealth,
         markAlertsSounded,
         dismissAlert,
@@ -5200,6 +5280,7 @@ window.__ModuleLoader__.load({
         components: Object.freeze({
           CatalogSection,
           SettingsSection,
+          SetupPanel,
           WideCard,
           UsageCard,
           DetailOverlay,

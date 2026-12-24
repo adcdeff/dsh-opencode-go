@@ -110,7 +110,8 @@ function toHttpError(error) {
   if (code === ERRORS.KEY_INVALID) return new HttpError(code, 401)
   if (code === ERRORS.KEY_FORBIDDEN || code === ERRORS.SUBSCRIPTION_REQUIRED) return new HttpError(code, 403)
   if (code === ERRORS.MODEL_ACCESS_MISSING) return new HttpError(code, 409)
-  if (code === ERRORS.RATE_LIMITED) return new HttpError(code, 429)
+  if (code === ERRORS.RATE_LIMITED || code === ERRORS.REFRESH_COOLDOWN) return new HttpError(code, 429)
+  if (code === ERRORS.PROVIDER_ENDPOINT_UNOFFICIAL) return new HttpError(code, 409)
   if (code === ERRORS.NOT_CONFIGURED) return new HttpError(code, 409)
   if (code === ERRORS.EXPORT_FORBIDDEN) return new HttpError(code, 403)
   if (code === ERRORS.EXPORT_UNAVAILABLE) return new HttpError(code, 503)
@@ -184,10 +185,41 @@ export function apply(ctx) {
   const usageStreamRefreshTimers = new Map()
   let disposed = false
   let exportSnapshot = null
-  let lastManualRefresh = 0
+  const lastManualRefresh = new Map()
   let hasCredential = false
   let credentialWritePending = false
-  const pollAbort = new AbortController()
+  let pollAbort = new AbortController()
+  let credentialEpoch = 0
+
+  // Persist calls may arrive before the state file has loaded (for example an
+  // early route request). Wait for load/ledger reconciliation so a write can
+  // never overwrite loaded preferences or cached snapshots with defaults.
+  const stateLoaded = (async () => {
+    let loaded
+    try {
+      loaded = await store.load()
+    } catch (error) {
+      warn('state load failed; starting empty', error)
+      return
+    }
+    try {
+      if (loaded?.ledger !== undefined && loaded.ledger !== null) {
+        const pendingDays = liveLedger.days
+        const pendingLast = liveLedger.lastUsed
+        liveLedger.days = loaded.ledger.days ?? {}
+        liveLedger.lastUsed = loaded.ledger.lastUsed ?? {}
+        mergeStartupLedger(liveLedger, pendingDays, pendingLast)
+        pruneLedger(liveLedger)
+      }
+      const current = store.get()
+      if (current !== undefined) {
+        // Point the durable state at the same live ledger object.
+        await store.update(state => ({ ...state, ledger: liveLedger }))
+      }
+    } catch (error) {
+      warn('state initialization failed', error)
+    }
+  })()
 
   /** Counter fields shared by every ledger bucket. */
   const LEDGER_COUNTERS = Object.freeze([
@@ -281,6 +313,8 @@ export function apply(ctx) {
   async function persist(patch) {
     if (disposed) return
     try {
+      await stateLoaded
+      if (disposed) return
       // Enforce the documented retention window on every durable write.
       pruneLedger(liveLedger)
       await store.update((current) => ({
@@ -360,7 +394,7 @@ export function apply(ctx) {
       return state.catalog
     }
     const token = await resolveKey()
-    const result = await fetchCatalog({ token: token ?? undefined })
+    const result = await fetchCatalog({ token: token ?? undefined, signal: pollAbort.signal })
     await mergeCatalog(result)
     return { fetchedAt: result.fetchedAt, models: result.models }
   }
@@ -371,18 +405,20 @@ export function apply(ctx) {
    * @returns {Promise<object|null>} the fresh account snapshot, or null.
    */
   async function refreshAccount() {
+    const epoch = credentialEpoch
+    const signal = pollAbort.signal
     const token = await resolveKey()
     if (token === null) return null
     try {
-      const account = await fetchAccount({ token, signal: pollAbort.signal })
+      const account = await fetchAccount({ token, signal })
+      if (disposed || epoch !== credentialEpoch) return null
       await persist({ account: { ...account, failure: null } })
       return account
     } catch (error) {
+      if (disposed || epoch !== credentialEpoch) return null
       const failure = failureFromError(error)
-      const previous = currentState()?.account
-      const base = typeof previous === 'object' && previous !== null ? previous : {}
-      // Persist an attempt timestamp even for the first failure so the UI can
-      // surface `key.accountFailed` instead of pretending no check happened.
+      // Never keep the previous key's scopes/expiry visible after a failed
+      // refresh: stale permissions must not masquerade as current facts.
       await persist({
         account: {
           fetchedAt: new Date().toISOString(),
@@ -390,7 +426,6 @@ export function apply(ctx) {
           expiresAt: null,
           permissions: null,
           scopes: [],
-          ...base,
           failure,
         },
       })
@@ -509,6 +544,33 @@ export function apply(ctx) {
   }
 
   /**
+   * Invalidate every operation that belongs to the previous credential.
+   * Stopping the scheduler suppresses in-flight snapshots; aborting the shared
+   * controller cancels account/catalog requests; bumping the epoch drops late
+   * account results. A fresh controller is installed for the new credential.
+   * @returns {void}
+   */
+  function invalidateCredentialOperations() {
+    credentialEpoch += 1
+    try {
+      pollAbort.abort()
+    } catch {
+      // Already aborted.
+    }
+    pollAbort = new AbortController()
+    try {
+      scheduler.stop()
+    } catch {
+      // A stopped scheduler is already clean.
+    }
+    try {
+      catalogWatcher.stop()
+    } catch {
+      // A stopped watcher is already clean.
+    }
+  }
+
+  /**
    * Start the automatic runtime once a credential is known to be configured.
    *
    * The credentials service can become ready after the plugin's first apply
@@ -551,26 +613,29 @@ export function apply(ctx) {
    */
   function syncRuntimeFromCredential() {
     if (disposed || credentialWritePending) return
-    void describeCredential().then((credential) => {
+    void (async () => {
+      await stateLoaded
       if (disposed || credentialWritePending) return
-      if (credential.configured) {
-        if (activateRuntime({ immediate: true })) {
-          void reconcileProviderSelection().catch((error) => {
-            warn('credential activation provider sync failed', error)
-          })
-        }
-        return
+      invalidateCredentialOperations()
+      const epoch = credentialEpoch
+      hasCredential = false
+      const credential = await describeCredential()
+      if (disposed || credentialWritePending || epoch !== credentialEpoch) return
+      exportSnapshot = null
+      // The reference changed outside this plugin: cached data may belong to
+      // the previous key, so clear it before the fresh runtime starts.
+      await persist({ usage: null, account: null, alerts: { ack: {}, sound: {} } })
+      if (!credential.configured) return
+      if (activateRuntime({ immediate: true })) {
+        void refreshAccount().then((fresh) => {
+          if (fresh !== null && modelAccessOf(fresh) !== false) {
+            void reconcileProviderSelection().catch((error) => {
+              warn('credential activation provider sync failed', error)
+            })
+          }
+        })
       }
-      if (hasCredential) {
-        hasCredential = false
-        try {
-          scheduler.stop()
-        } catch {
-          // A stopped scheduler is already clean.
-        }
-        applyWatcher()
-      }
-    }).catch(() => {})
+    })().catch(() => {})
   }
 
   /**
@@ -904,12 +969,14 @@ export function apply(ctx) {
     if (credentials === undefined || typeof credentials.set !== 'function') {
       throw new HttpError(ERRORS.CREDENTIALS_UNAVAILABLE, 503)
     }
+    const providerBefore = providerStatus({ llm: service(ctx, 'llm'), settings: service(ctx, 'settings') })
+    if (providerBefore.configured === true && providerBefore.endpointOfficial !== true) {
+      throw new HttpError(ERRORS.PROVIDER_ENDPOINT_UNOFFICIAL, 409)
+    }
 
     const warnings = []
-    let verified = false
     let verifiedUsage = null
     let verifiedFetchedAt = null
-    let usageFailureCode = null
     let account = null
     let accountFailure = null
 
@@ -922,7 +989,6 @@ export function apply(ctx) {
     ])
 
     if (usageOutcome.status === 'fulfilled') {
-      verified = true
       verifiedUsage = usageOutcome.value.usage
       verifiedFetchedAt = usageOutcome.value.fetchedAt
     } else {
@@ -933,16 +999,12 @@ export function apply(ctx) {
       if (code === ERRORS.KEY_FORBIDDEN || code === ERRORS.SUBSCRIPTION_REQUIRED) {
         throw new HttpError(code, 403)
       }
-      if (code === ERRORS.RATE_LIMITED) throw new HttpError(ERRORS.RATE_LIMITED, 429)
-      // Only a transport failure (the key could not be checked) stores the key
-      // unverified. An upstream 5xx, an invalid payload, or an internal failure
-      // is surfaced instead of persisting a key that was never accepted.
-      if (code === ERRORS.NETWORK || code === ERRORS.TIMEOUT) {
-        usageFailureCode = code
-        warnings.push(code)
-      } else {
-        throw toHttpError(usageOutcome.reason)
+      if (code === ERRORS.RATE_LIMITED || code === ERRORS.REFRESH_COOLDOWN) {
+        throw new HttpError(code, 429)
       }
+      // A key that cannot be verified is never stored: a network failure must
+      // not silently replace an existing working key with an unverified one.
+      throw toHttpError(usageOutcome.reason)
     }
 
     if (accountOutcome.status === 'fulfilled') {
@@ -962,16 +1024,10 @@ export function apply(ctx) {
       credentialWritePending = false
     }
 
-    if (verified) {
-      await persist({ usage: { fetchedAt: verifiedFetchedAt, usage: verifiedUsage, failure: null } })
-    } else {
-      await persist({
-        usage: {
-          ...(currentState()?.usage ?? {}),
-          failure: failureFromError(codedError(usageFailureCode ?? ERRORS.NETWORK)),
-        },
-      })
-    }
+    // The credentials write succeeded; no in-flight request from the previous
+    // key may persist a snapshot or auth failure for the new one.
+    invalidateCredentialOperations()
+    await persist({ usage: { fetchedAt: verifiedFetchedAt, usage: verifiedUsage, failure: null } })
     // A new key may replace a previous key with different permissions. Never
     // keep the old key's workspace/scopes after a failed account check.
     await persist({
@@ -1036,11 +1092,12 @@ export function apply(ctx) {
     const intervals = settingsOf()
     scheduler.setIntervals({ activeMs: intervals.activeMs, idleMs: intervals.idleMs })
     try {
-      scheduler.start({ immediate: verified === false })
+      // The verified usage snapshot above is already fresh; do not spend an
+      // extra official request or consume the manual-refresh cooldown here.
+      scheduler.start({ immediate: false })
     } catch (error) {
       warn('scheduler start failed', error)
     }
-    if (verified) void scheduler.refreshNow().catch(() => {})
 
     return {
       ok: true,
@@ -1056,24 +1113,50 @@ export function apply(ctx) {
     if (credentials === undefined || typeof credentials.unset !== 'function') {
       throw new HttpError(ERRORS.CREDENTIALS_UNAVAILABLE, 503)
     }
+    const before = await describeCredential()
+    if (!before.available) throw new HttpError(ERRORS.CREDENTIALS_UNAVAILABLE, 503)
+    // Environment / .env sources are not stored by this plugin and cannot be
+    // removed through credentials.unset. Leave the active runtime untouched.
+    if (before.configured && before.source !== 'file') {
+      return {
+        ok: true,
+        removed: false,
+        fallbackSource: before.source,
+        status: await statusSnapshot(),
+      }
+    }
     credentialWritePending = true
     try {
       await credentials.unset(CREDENTIAL_REF)
-      hasCredential = false
     } catch (error) {
       throw new HttpError(ERRORS.CREDENTIALS_UNAVAILABLE, 503)
     } finally {
       credentialWritePending = false
     }
-    scheduler.stop()
-    try {
-      catalogWatcher.stop()
-    } catch {
-      // A stopped watcher is already clean.
-    }
+    invalidateCredentialOperations()
+    hasCredential = false
     exportSnapshot = null
     await persist({ usage: null, account: null, alerts: { ack: {}, sound: {} } })
-    return statusSnapshot()
+    const after = await describeCredential()
+    if (after.configured) {
+      // Removing the stored reference revealed an environment/.env fallback.
+      // Restart the runtime against that key and report the partial removal.
+      activateRuntime({ immediate: true })
+      void refreshAccount().then((fresh) => {
+        if (fresh !== null && modelAccessOf(fresh) !== false) {
+          void reconcileProviderSelection().catch((error) => {
+            warn('fallback credential provider sync failed', error)
+          })
+        }
+      })
+      return {
+        ok: true,
+        removed: false,
+        fallbackSource: after.source,
+        status: await statusSnapshot(),
+      }
+    }
+    return { ok: true, removed: before.configured, status: await statusSnapshot() }
   }
 
   /** @returns {Promise<{ok: true}>} result. */
@@ -1284,12 +1367,13 @@ export function apply(ctx) {
    * Run one manual refresh with a small cooldown.
    * @returns {void} after the operation is admitted.
    */
-  function admitManualRefresh() {
+  function admitManualRefresh(target) {
     const now = Date.now()
-    if (now - lastManualRefresh < MANUAL_REFRESH_COOLDOWN_MS) {
-      throw new HttpError(ERRORS.RATE_LIMITED, 429)
+    const last = lastManualRefresh.get(target) ?? 0
+    if (now - last < MANUAL_REFRESH_COOLDOWN_MS) {
+      throw new HttpError(ERRORS.REFRESH_COOLDOWN, 429)
     }
-    lastManualRefresh = now
+    lastManualRefresh.set(target, now)
   }
 
   /** @returns {Promise<object>} refreshed status/detail. */
@@ -1300,7 +1384,7 @@ export function apply(ctx) {
       const trigger = ['manual', 'turn-end', 'dialog-open', 'fallback'].includes(body.trigger)
         ? body.trigger
         : 'manual'
-      if (trigger === 'manual') admitManualRefresh()
+      if (trigger === 'manual') admitManualRefresh('usage')
       let schedulerStarted = false
       try {
         schedulerStarted = scheduler.getState().started === true
@@ -1337,7 +1421,7 @@ export function apply(ctx) {
       }
       return { ok: true, status: await statusSnapshot() }
     }
-    admitManualRefresh()
+    admitManualRefresh('catalog')
     const catalog = await loadCatalog({ force: true })
     // A manual catalog check restarts the automatic cadence.
     applyWatcher()
@@ -1393,7 +1477,7 @@ export function apply(ctx) {
     if (body.range !== undefined && body.range !== USAGE_EXPORT_RANGE) {
       throw new HttpError(ERRORS.BAD_REQUEST, 400)
     }
-    admitManualRefresh()
+    admitManualRefresh('export')
     const token = await resolveKey()
     if (token === null) throw new HttpError(ERRORS.NOT_CONFIGURED, 409)
     const catalog = cachedModels()
@@ -1414,10 +1498,12 @@ export function apply(ctx) {
     return { ok: true, export: exportSnapshot }
   }
 
-  // Routes are registered synchronously; handlers await the state load through
-  // the state store's own serialized accessors.
+  // Routes are registered synchronously; the route wrapper awaits `ready`
+  // before any handler reads or writes state, so early requests cannot observe
+  // the pre-load defaults.
   registerRoutes(ctx, {
     onError: (error) => { warn('route failed', error) },
+    waitForReady: () => ready,
     routes: [
       {
         method: 'GET',
@@ -1436,7 +1522,7 @@ export function apply(ctx) {
           try {
             const body = await readJsonObject(req, MAX_BODY_BYTES)
             if (body.clear === true) {
-              sendJson(res, 200, { ok: true, status: await clearKey() })
+              sendJson(res, 200, await clearKey())
               return
             }
             sendJson(res, 200, await saveKey(body))
@@ -1535,32 +1621,12 @@ export function apply(ctx) {
     ],
   })
 
-  // Load the state, adopt the durable ledger into the live object, then start
-  // polling only when a key is present. Failures keep the plugin's routes
-  // available with an empty but valid state.
+  // Wait for state load/ledger reconciliation, then start polling only when a
+  // key is present. A rejected activation is logged and resolved so routes
+  // still remain available with a valid state.
   const ready = (async () => {
-    let loaded
-    try {
-      loaded = await store.load()
-    } catch (error) {
-      warn('state load failed; starting empty', error)
-      loaded = undefined
-    }
-    if (loaded?.ledger !== undefined && loaded.ledger !== null) {
-      const pendingDays = liveLedger.days
-      const pendingLast = liveLedger.lastUsed
-      liveLedger.days = loaded.ledger.days ?? {}
-      liveLedger.lastUsed = loaded.ledger.lastUsed ?? {}
-      mergeStartupLedger(liveLedger, pendingDays, pendingLast)
-      pruneLedger(liveLedger)
-    }
-    if (loaded !== undefined) {
-      const current = store.get()
-      if (current !== undefined) {
-        // Point the durable state at the same live ledger object.
-        await store.update(state => ({ ...state, ledger: liveLedger }))
-      }
-    }
+    await stateLoaded
+    if (disposed) return
     const settings = settingsOf()
     try {
       scheduler.setIntervals({ activeMs: settings.activeMs, idleMs: settings.idleMs })
@@ -1591,8 +1657,7 @@ export function apply(ctx) {
         })
       }
     }
-  })()
-  void ready.catch((error) => { warn('initialization failed', error) })
+  })().catch((error) => { warn('initialization failed', error) })
 
   ctx.effect(() => () => {
     disposed = true

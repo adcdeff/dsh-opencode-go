@@ -158,7 +158,11 @@ async function mount(seed, options = {}) {
     },
   }
   apply(ctx)
-  await new Promise(resolve => setTimeout(resolve, 80))
+  // Establish a deterministic barrier: the status route awaits Host
+  // initialization (state load + startup provider reconciliation) before
+  // answering, so tests never record a baseline mid-startup.
+  const ready = await get(routes, '/opencode-go/status')
+  if (ready.status !== 200) throw new Error(`prefs test mount was not ready: ${ready.status}`)
   return {
     routes,
     settings,
